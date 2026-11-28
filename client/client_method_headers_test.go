@@ -240,13 +240,22 @@ func TestClientMethodHeaders(t *testing.T) {
 		client, recorder := newRecordingClient(t, `{"allowed":true}`)
 
 		body := fgaSdkClient.ClientBatchCheckClientBody{{User: "user:anne", Relation: "viewer", Object: "document:1"}}
-		_, err := client.ClientBatchCheck(context.Background()).Body(body).Execute()
+		// The same custom-only headers map is passed to both calls, so a default added to it would be reused
+		callerHeaders := map[string]string{"X-Custom": "value"}
+		options := fgaSdkClient.ClientBatchCheckClientOptions{
+			RequestOptions: fgaSdkClient.RequestOptions{Headers: callerHeaders},
+		}
+		_, err := client.ClientBatchCheck(context.Background()).Body(body).Options(options).Execute()
 		require.NoError(t, err)
-		_, err = client.ClientBatchCheck(context.Background()).Body(body).Execute()
+		_, err = client.ClientBatchCheck(context.Background()).Body(body).Options(options).Execute()
 		require.NoError(t, err)
 
 		requests := recorder.all()
 		require.Len(t, requests, 2)
-		assert.NotEqual(t, requests[0].Get(clientBulkRequestIdHeader), requests[1].Get(clientBulkRequestIdHeader))
+		assert.Equal(t, map[string]string{"X-Custom": "value"}, callerHeaders, "the caller's headers map must not be modified")
+		first, second := requests[0].Get(clientBulkRequestIdHeader), requests[1].Get(clientBulkRequestIdHeader)
+		assert.Regexp(t, uuidV4Pattern, first)
+		assert.Regexp(t, uuidV4Pattern, second)
+		assert.NotEqual(t, first, second)
 	})
 }
