@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -421,32 +422,107 @@ func TestRetrieveErrorDoesNotRetainCredentials(t *testing.T) {
 }
 
 func TestRetrieveTokenRetriesSendRequestBody(t *testing.T) {
-	ResetAuthCache()
+	const (
+		errorBody = `{"error":"temporarily_unavailable"}`
+		tokenBody = `{"access_token":"ACCESS_TOKEN","token_type":"bearer"}`
+	)
+	attempts := testMaxRetry + 1
+	unavailable := make([]int, attempts)
+	recovers := make([]int, attempts)
+	for i := range unavailable {
+		unavailable[i] = http.StatusServiceUnavailable
+		recovers[i] = http.StatusInternalServerError
+	}
+	recovers[attempts-1] = http.StatusOK
 
-	var bodies []string
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		bodies = append(bodies, string(body))
-		if len(bodies) <= testMaxRetry {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"ACCESS_TOKEN","token_type":"bearer"}`))
-	}))
-	srv.EnableHTTP2 = true
-	srv.StartTLS()
-	defer srv.Close()
+	tests := []struct {
+		name       string
+		statuses   []int
+		wantToken  string
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:      "succeeds when a later attempt is accepted",
+			statuses:  recovers,
+			wantToken: "ACCESS_TOKEN",
+		},
+		{
+			name:       "returns the endpoint failure when every attempt is unavailable",
+			statuses:   unavailable,
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   errorBody,
+		},
+	}
 
-	ctx := context.WithValue(context.Background(), HTTPClient, srv.Client())
-	token, err := RetrieveToken(ctx, "client-id", "client-secret", srv.URL,
-		url.Values{"audience": {"api"}}, AuthStyleInParams, testTokenRequestConfig)
-	require.NoError(t, err)
-	require.Equal(t, "ACCESS_TOKEN", token.AccessToken)
-	require.Len(t, bodies, testMaxRetry+1)
-	for i, body := range bodies {
-		require.NotEmpty(t, body, "attempt %d sent an empty body", i)
-		require.Equal(t, bodies[0], body, "attempt %d sent a different body", i)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ResetAuthCache()
+
+			var mu sync.Mutex
+			var bodies []string
+			var readErr error
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				mu.Lock()
+				if err != nil && readErr == nil {
+					readErr = err
+				} else if err == nil && r.ContentLength >= 0 && int64(len(body)) != r.ContentLength && readErr == nil {
+					readErr = fmt.Errorf("body length %d, Content-Length %d", len(body), r.ContentLength)
+				}
+				n := len(bodies)
+				bodies = append(bodies, string(body))
+				mu.Unlock()
+				if err != nil {
+					http.Error(w, "read body", http.StatusBadRequest)
+					return
+				}
+				if n >= len(tt.statuses) {
+					http.Error(w, "unexpected attempt", http.StatusBadRequest)
+					return
+				}
+				status := tt.statuses[n]
+				w.Header().Set("Content-Type", "application/json")
+				if status == http.StatusOK {
+					_, _ = w.Write([]byte(tokenBody))
+					return
+				}
+				w.WriteHeader(status)
+				if status == http.StatusServiceUnavailable {
+					_, _ = w.Write([]byte(errorBody))
+				}
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+
+			ctx := context.WithValue(context.Background(), HTTPClient, srv.Client())
+			token, err := RetrieveToken(ctx, "client-id", "client-secret", srv.URL,
+				url.Values{"audience": {"api"}}, AuthStyleInParams, testTokenRequestConfig)
+
+			mu.Lock()
+			gotBodies := append([]string(nil), bodies...)
+			gotReadErr := readErr
+			mu.Unlock()
+			require.NoError(t, gotReadErr)
+			require.Len(t, gotBodies, len(tt.statuses))
+			for i, body := range gotBodies {
+				require.NotEmpty(t, body, "attempt %d sent an empty body", i)
+				require.Equal(t, gotBodies[0], body, "attempt %d sent a different body", i)
+			}
+
+			if tt.wantToken != "" {
+				require.NoError(t, err)
+				require.Equal(t, tt.wantToken, token.AccessToken)
+				return
+			}
+
+			var rErr *RetrieveError
+			require.ErrorAs(t, err, &rErr)
+			require.NotNil(t, rErr.Response)
+			assert.Equal(t, tt.wantStatus, rErr.Response.StatusCode)
+			assert.Equal(t, tt.wantBody, string(rErr.Body))
+		})
 	}
 }
