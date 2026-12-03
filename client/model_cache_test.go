@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,21 +38,6 @@ func (r *testModelReader) read(ctx context.Context) (string, error) {
 	return r.value, r.err
 }
 
-// waitForWaiters returns once n calls wait for the read of key.
-func waitForWaiters(t *testing.T, cache *modelCache[string], key modelCacheKey, n int) {
-	t.Helper()
-	for {
-		cache.mu.Lock()
-		pending := cache.reads[key]
-		waiting := pending != nil && pending.waiters == n
-		cache.mu.Unlock()
-		if waiting {
-			return
-		}
-		runtime.Gosched()
-	}
-}
-
 type lookupResult struct {
 	value string
 	hit   bool
@@ -80,7 +64,7 @@ func TestModelCache_ParallelLookupsShareOneRead(t *testing.T) {
 	for i := range results {
 		results[i] = lookupAsync(context.Background(), cache, testModelKey, reader.read)
 	}
-	waitForWaiters(t, cache, testModelKey, callers)
+	waitForModelReadWaiters(t, cache, testModelKey, callers)
 	close(reader.release)
 
 	for _, result := range results {
@@ -108,7 +92,7 @@ func TestModelCache_EveryWaiterGetsTheError(t *testing.T) {
 
 	first := lookupAsync(context.Background(), cache, testModelKey, reader.read)
 	second := lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	waitForWaiters(t, cache, testModelKey, 2)
+	waitForModelReadWaiters(t, cache, testModelKey, 2)
 	close(reader.release)
 
 	for _, result := range []<-chan lookupResult{first, second} {
@@ -153,7 +137,7 @@ func TestModelCache_CancelledWaiterLeavesTheReadToOthers(t *testing.T) {
 	leaving := lookupAsync(ctx, cache, testModelKey, reader.read)
 	readCtx := <-reader.started
 	staying := lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	waitForWaiters(t, cache, testModelKey, 2)
+	waitForModelReadWaiters(t, cache, testModelKey, 2)
 
 	cancel()
 	got := <-leaving
@@ -188,7 +172,7 @@ func TestModelCache_LastWaiterLeavingCancelsTheRead(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	leaving := lookupAsync(ctx, cache, testModelKey, abandoned)
-	waitForWaiters(t, cache, testModelKey, 1)
+	waitForModelReadWaiters(t, cache, testModelKey, 1)
 	cancel()
 
 	got := <-leaving
