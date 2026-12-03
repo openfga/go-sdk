@@ -144,3 +144,55 @@ func (m *Metrics) HTTPRequestDuration(value float64, attrs map[*Attribute]string
 
 	return histogram, err
 }
+
+// BatchCheckChecksRequested adds the number of checks passed to a BatchCheck call with MergeEquivalentChecks on.
+func (m *Metrics) BatchCheckChecksRequested(value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
+	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED == nil {
+		return nil, nil
+	}
+
+	return m.addToCounter(BatchCheckChecksRequested, value, attrs)
+}
+
+// BatchCheckChecksSent adds the number of checks a BatchCheck call with MergeEquivalentChecks on sent.
+func (m *Metrics) BatchCheckChecksSent(value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
+	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT == nil {
+		return nil, nil
+	}
+
+	return m.addToCounter(BatchCheckChecksSent, value, attrs)
+}
+
+// BatchCheckMergeFallback counts BatchCheck calls with MergeEquivalentChecks on that sent their checks unmerged.
+func (m *Metrics) BatchCheckMergeFallback(value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
+	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK == nil {
+		return nil, nil
+	}
+
+	return m.addToCounter(BatchCheckMergeFallback, value, attrs)
+}
+
+// ModelCacheLookup counts authorization model cache lookups. Pass the result (hit or miss) as FGAClientModelCacheResult.
+func (m *Metrics) ModelCacheLookup(value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
+	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_MODEL_CACHE_LOOKUP == nil {
+		return nil, nil
+	}
+
+	return m.addToCounter(ModelCacheLookup, value, attrs)
+}
+
+func (m *Metrics) addToCounter(counter *Counter, value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
+	instrument, err := m.GetCounter(counter.Name, counter.Description)
+	if err != nil {
+		return instrument, err
+	}
+
+	set, err := m.PrepareAttributes(counter, attrs, m.Configuration)
+	if err != nil {
+		return instrument, err
+	}
+
+	instrument.Add(context.Background(), value, metric.WithAttributeSet(set))
+
+	return instrument, nil
+}
