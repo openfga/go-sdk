@@ -46,7 +46,11 @@ type APIExecutorRequest struct {
 	// Can override default headers like Content-Type and Accept if needed.
 	Headers map[string]string
 
-	// TODO: Add support for request options like per-request timeouts, cancellation, retry options, etc.
+	// RetryParams overrides the client's retry settings for this request.
+	// If nil, the client's RetryParams (or the defaults) apply.
+	RetryParams *RetryParams
+
+	// TODO: Add support for request options like per-request timeouts.
 }
 
 // APIExecutorRequestBuilder provides a fluent interface for building APIExecutorRequest instances.
@@ -135,6 +139,19 @@ func (b *APIExecutorRequestBuilder) WithHeaders(headers map[string]string) *APIE
 		return b
 	}
 	b.request.Headers = headers
+	return b
+}
+
+// WithRetryParams overrides the client's retry settings for this request.
+// For example, MaxRetry 0 sends the request once. If retryParams is nil, the client's settings apply.
+// Like the client's settings, MinWaitInMs must be greater than 0.
+func (b *APIExecutorRequestBuilder) WithRetryParams(retryParams *RetryParams) *APIExecutorRequestBuilder {
+	if retryParams == nil {
+		b.request.RetryParams = nil
+		return b
+	}
+	params := *retryParams
+	b.request.RetryParams = &params
 	return b
 }
 
@@ -247,6 +264,11 @@ func validateRequest(request APIExecutorRequest) error {
 	if request.Path == "" {
 		return reportError("path is required")
 	}
+	if request.RetryParams != nil {
+		if err := request.RetryParams.Validate(); err != nil {
+			return reportError("invalid retryParams: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -331,7 +353,7 @@ func (e *apiExecutor) executeInternal(ctx context.Context, request APIExecutorRe
 	}
 
 	// Get retry configuration
-	retryParams := e.getRetryParams()
+	retryParams := e.getRetryParams(request)
 	storeID := request.PathParameters["store_id"]
 
 	var lastResponse *APIExecutorResponse
@@ -383,8 +405,11 @@ func (e *apiExecutor) executeInternal(ctx context.Context, request APIExecutorRe
 	return nil, reportError("request failed without response")
 }
 
-// getRetryParams returns the retry parameters, using defaults if not configured.
-func (e *apiExecutor) getRetryParams() RetryParams {
+// getRetryParams returns the request's retry parameters if it has any, else the client's, else the defaults.
+func (e *apiExecutor) getRetryParams(request APIExecutorRequest) RetryParams {
+	if request.RetryParams != nil {
+		return *request.RetryParams
+	}
 	if e.client.cfg.RetryParams != nil {
 		return *e.client.cfg.RetryParams
 	}
@@ -803,7 +828,7 @@ func (e *apiExecutor) ExecuteStreaming(ctx context.Context, request APIExecutorR
 	storeID := request.PathParameters["store_id"]
 
 	// Get retry configuration — same retry logic as executeInternal for the initial connection phase
-	retryParams := e.getRetryParams()
+	retryParams := e.getRetryParams(request)
 
 	// Track from before the retry loop so telemetry captures total time to connection including any retry waits.
 	requestStarted := time.Now()
