@@ -1,12 +1,19 @@
 package oauth2
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/openfga/go-sdk/internal/tokenfailure"
 )
 
 type tokenSource struct{ token *Token }
@@ -144,6 +151,185 @@ func TestTransportTokenSourceTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = res.Body.Close()
+	}
+}
+
+type errorTokenSource struct{ err error }
+
+func (s *errorTokenSource) Token() (*Token, error) {
+	return nil, s.err
+}
+
+func TestTransportTokenError(t *testing.T) {
+	retrieveErr := &RetrieveError{
+		Response: &http.Response{Status: "429 Too Many Requests", StatusCode: http.StatusTooManyRequests},
+		Body:     []byte("slow down"),
+	}
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "retrieve error", err: retrieveErr},
+		{name: "other error", err: errors.New("dial tcp: connection refused")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent atomic.Bool
+			server := newMockServer(func(w http.ResponseWriter, r *http.Request) { sent.Store(true) })
+			defer server.Close()
+			client := &http.Client{Transport: &Transport{Source: &errorTokenSource{err: tc.err}}}
+
+			res, err := client.Get(server.URL)
+			if res != nil {
+				_ = res.Body.Close()
+				t.Fatalf("Response = %v; want nil", res)
+			}
+			if sent.Load() {
+				t.Errorf("request was sent without a token")
+			}
+
+			var tokenErr *TokenError
+			if !errors.As(err, &tokenErr) {
+				t.Fatalf("errors.As(%T, *TokenError) = false; want true", err)
+			}
+			if tokenErr.Err != tc.err {
+				t.Errorf("TokenError.Err = %v; want %v", tokenErr.Err, tc.err)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Errorf("errors.Is(err, source error) = false; want true")
+			}
+			// The message is the same as before the source error was wrapped.
+			want := (&url.Error{Op: "Get", URL: server.URL, Err: tc.err}).Error()
+			if got := err.Error(); got != want {
+				t.Errorf("err.Error() = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+// fakeNetError is a net.Error with a chosen Timeout and Temporary.
+type fakeNetError struct{ timeout, temporary bool }
+
+func (e fakeNetError) Error() string   { return "fake network error" }
+func (e fakeNetError) Timeout() bool   { return e.timeout }
+func (e fakeNetError) Temporary() bool { return e.temporary }
+
+func TestTokenErrorTimeoutAndTemporary(t *testing.T) {
+	tests := []struct {
+		name          string
+		err           error
+		wantTimeout   bool
+		wantTemporary bool
+	}{
+		{name: "timeout", err: fakeNetError{timeout: true, temporary: true}, wantTimeout: true, wantTemporary: true},
+		{name: "wrapped timeout", err: fmt.Errorf("oauth2: %w", fakeNetError{timeout: true}), wantTimeout: true},
+		{name: "not a timeout", err: fakeNetError{temporary: true}, wantTemporary: true},
+		{name: "plain error", err: errors.New("no token")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenErr := &TokenError{Err: tc.err}
+			if got := tokenErr.Timeout(); got != tc.wantTimeout {
+				t.Errorf("Timeout() = %v; want %v", got, tc.wantTimeout)
+			}
+			if got := tokenErr.Temporary(); got != tc.wantTemporary {
+				t.Errorf("Temporary() = %v; want %v", got, tc.wantTemporary)
+			}
+
+			// The same answer through http.Client.Do, which wraps it in a *url.Error.
+			server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
+			defer server.Close()
+			client := &http.Client{Transport: &Transport{Source: &errorTokenSource{err: tc.err}}}
+			res, err := client.Get(server.URL)
+			if res != nil {
+				_ = res.Body.Close()
+			}
+			var urlErr *url.Error
+			if !errors.As(err, &urlErr) {
+				t.Fatalf("errors.As(%v, *url.Error) = false; want true", err)
+			}
+			if got := urlErr.Timeout(); got != tc.wantTimeout {
+				t.Errorf("(*url.Error).Timeout() = %v; want %v", got, tc.wantTimeout)
+			}
+			if got := os.IsTimeout(err); got != tc.wantTimeout {
+				t.Errorf("os.IsTimeout = %v; want %v", got, tc.wantTimeout)
+			}
+		})
+	}
+}
+
+func TestTransportTokenErrorKeepsRetrieveError(t *testing.T) {
+	source := &RetrieveError{
+		Response: &http.Response{Status: "500 Internal Server Error", StatusCode: http.StatusInternalServerError},
+	}
+	server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
+	defer server.Close()
+	client := &http.Client{Transport: &Transport{Source: &errorTokenSource{err: source}}}
+
+	res, err := client.Get(server.URL)
+	if res != nil {
+		_ = res.Body.Close()
+	}
+
+	var retrieveErr *RetrieveError
+	if !errors.As(err, &retrieveErr) {
+		t.Fatalf("errors.As(%T, *RetrieveError) = false; want true", err)
+	}
+	if retrieveErr.Response.StatusCode != http.StatusInternalServerError {
+		t.Errorf("StatusCode = %d; want %d", retrieveErr.Response.StatusCode, http.StatusInternalServerError)
+	}
+}
+
+func TestTransportMarksTokenFailuresOnTheRequestContext(t *testing.T) {
+	tests := []struct {
+		name       string
+		source     TokenSource
+		wantMarked bool
+	}{
+		{name: "token failure", source: &errorTokenSource{err: errors.New("no token")}, wantMarked: true},
+		{name: "token", source: StaticTokenSource(&Token{AccessToken: "abc"})},
+		{name: "nil source", source: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
+			defer server.Close()
+			client := &http.Client{Transport: &Transport{Source: tc.source}}
+
+			ctx, marker := tokenfailure.WithMarker(context.Background())
+			_, other := tokenfailure.WithMarker(context.Background())
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, _ := client.Do(req)
+			if res != nil {
+				_ = res.Body.Close()
+			}
+
+			if got := marker.Marked(); got != tc.wantMarked {
+				t.Errorf("Marked() = %v; want %v", got, tc.wantMarked)
+			}
+			if other.Marked() {
+				t.Errorf("a marker the request didn't use was marked")
+			}
+		})
+	}
+}
+
+func TestTransportNilTokenSourceIsNotTokenError(t *testing.T) {
+	server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
+	defer server.Close()
+	client := &http.Client{Transport: &Transport{}}
+
+	res, err := client.Get(server.URL)
+	if res != nil {
+		_ = res.Body.Close()
+	}
+
+	var tokenErr *TokenError
+	if errors.As(err, &tokenErr) {
+		t.Errorf("errors.As(err, *TokenError) = true for a nil Source; want false")
 	}
 }
 
