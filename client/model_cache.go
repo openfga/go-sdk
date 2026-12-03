@@ -1,0 +1,173 @@
+package client
+
+import (
+	"container/list"
+	_context "context"
+	"fmt"
+	"sync"
+)
+
+// modelCacheSize is how many models a client keeps. Apps rarely use more than a few.
+const modelCacheSize = 32
+
+// modelCacheKey identifies a model. Model IDs are unique per store, so the key has both.
+type modelCacheKey struct {
+	storeId              string
+	authorizationModelId string
+}
+
+// modelCache keeps what BatchCheck's MergeEquivalentChecks needs from each authorization
+// model a client reads. A model never changes once it's written, so nothing goes stale.
+// Only successful reads are kept, and the least recently used model is dropped first.
+//
+// Calls for the same model share one read. Each call stops waiting when its own context
+// ends, and the read is cancelled once no call is waiting for it, so it can't leak.
+type modelCache[V any] struct {
+	mu       sync.Mutex
+	capacity int
+	order    *list.List // of *modelCacheEntry[V], most recently used first
+	entries  map[modelCacheKey]*list.Element
+	reads    map[modelCacheKey]*modelRead[V]
+}
+
+type modelCacheEntry[V any] struct {
+	key   modelCacheKey
+	value V
+}
+
+// modelRead is a read in flight. value and err are set before done is closed.
+type modelRead[V any] struct {
+	done    chan struct{}
+	value   V
+	err     error
+	waiters int
+	cancel  _context.CancelFunc
+}
+
+// modelReader reads a model and returns what the cache keeps for it.
+type modelReader[V any] func(ctx _context.Context) (V, error)
+
+func newModelCache[V any](capacity int) *modelCache[V] {
+	return &modelCache[V]{
+		capacity: capacity,
+		order:    list.New(),
+		entries:  make(map[modelCacheKey]*list.Element),
+		reads:    make(map[modelCacheKey]*modelRead[V]),
+	}
+}
+
+// lookup returns the cached value for key, or reads it with read. hit is true only if the
+// value was already cached: a call that waits for a read in flight is a miss. Every call
+// waiting for a read gets its result, including its error.
+//
+// A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
+func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read modelReader[V]) (value V, hit bool, err error) {
+	if c == nil {
+		value, err = read(ctx)
+		return value, false, err
+	}
+
+	c.mu.Lock()
+	if value, ok := c.cachedLocked(key); ok {
+		c.mu.Unlock()
+		return value, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return value, false, err
+	}
+	pending, ok := c.reads[key]
+	if !ok {
+		pending = c.startReadLocked(ctx, key, read)
+	}
+	pending.waiters++
+	c.mu.Unlock()
+
+	select {
+	case <-pending.done:
+		return pending.value, false, pending.err
+	case <-ctx.Done():
+		select {
+		case <-pending.done:
+			return pending.value, false, pending.err
+		default:
+		}
+		c.leave(key, pending)
+		return value, false, ctx.Err()
+	}
+}
+
+func (c *modelCache[V]) cachedLocked(key modelCacheKey) (V, bool) {
+	element, ok := c.entries[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	c.order.MoveToFront(element)
+	return element.Value.(*modelCacheEntry[V]).value, true
+}
+
+// startReadLocked starts a read that outlives the caller's context, so a caller that stops
+// waiting doesn't fail the read for the others.
+func (c *modelCache[V]) startReadLocked(ctx _context.Context, key modelCacheKey, read modelReader[V]) *modelRead[V] {
+	readCtx, cancel := _context.WithCancel(_context.WithoutCancel(ctx))
+	pending := &modelRead[V]{done: make(chan struct{}), cancel: cancel}
+	c.reads[key] = pending
+	go func() {
+		defer cancel()
+		c.run(readCtx, key, pending, read)
+	}()
+	return pending
+}
+
+func (c *modelCache[V]) run(ctx _context.Context, key modelCacheKey, pending *modelRead[V], read modelReader[V]) {
+	value, err := safeRead(ctx, read)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A read that every caller left is no longer registered. Its result is dropped.
+	if c.reads[key] == pending {
+		delete(c.reads, key)
+		if err == nil {
+			c.storeLocked(key, value)
+		}
+	}
+	pending.value, pending.err = value, err
+	close(pending.done)
+}
+
+// safeRead turns a panic in read into an error. Nothing else would recover it, since read
+// runs on its own goroutine.
+func safeRead[V any](ctx _context.Context, read modelReader[V]) (value V, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("model read panicked: %v", recovered)
+		}
+	}()
+	return read(ctx)
+}
+
+// leave stops waiting for a read, and cancels it if no one else is waiting.
+func (c *modelCache[V]) leave(key modelCacheKey, pending *modelRead[V]) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pending.waiters--
+	if pending.waiters == 0 && c.reads[key] == pending {
+		delete(c.reads, key)
+		pending.cancel()
+	}
+}
+
+func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
+	if element, ok := c.entries[key]; ok {
+		element.Value.(*modelCacheEntry[V]).value = value
+		c.order.MoveToFront(element)
+		return
+	}
+	c.entries[key] = c.order.PushFront(&modelCacheEntry[V]{key: key, value: value})
+	for c.order.Len() > c.capacity {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*modelCacheEntry[V]).key)
+	}
+}
