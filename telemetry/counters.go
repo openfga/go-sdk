@@ -3,6 +3,11 @@ package telemetry
 const (
 	METRIC_COUNTER_CREDENTIALS_REQUEST string = "fga-client.credentials.request"
 	METRIC_COUNTER_REQUEST_COUNT       string = "fga-client.request.count"
+
+	METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED string = "fga-client.batch_check.checks_requested"
+	METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT      string = "fga-client.batch_check.checks_sent"
+	METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK   string = "fga-client.batch_check.merge_fallback"
+	METRIC_COUNTER_MODEL_CACHE_LOOKUP           string = "fga-client.model_cache.lookup"
 )
 
 var CredentialsRequest = &Counter{
@@ -13,4 +18,24 @@ var CredentialsRequest = &Counter{
 var RequestCount = &Counter{
 	Name:        METRIC_COUNTER_REQUEST_COUNT,
 	Description: "The total number of HTTP requests made by the SDK.",
+}
+
+var BatchCheckChecksRequested = &Counter{
+	Name:        METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED,
+	Description: "The total number of checks passed to BatchCheck with MergeEquivalentChecks on.",
+}
+
+var BatchCheckChecksSent = &Counter{
+	Name:        METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT,
+	Description: "The total number of checks sent by BatchCheck with MergeEquivalentChecks on.",
+}
+
+var BatchCheckMergeFallback = &Counter{
+	Name:        METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK,
+	Description: "The total number of BatchCheck calls with MergeEquivalentChecks on that sent their checks unmerged, because the authorization model read failed with an error that doesn't fail the call (such as a 429, a 5xx or a timeout), or the checks couldn't be grouped.",
+}
+
+var ModelCacheLookup = &Counter{
+	Name:        METRIC_COUNTER_MODEL_CACHE_LOOKUP,
+	Description: "The total number of authorization model cache lookups by BatchCheck with MergeEquivalentChecks on.",
 }
