@@ -21,7 +21,9 @@ type modelCacheKey struct {
 // Only successful reads are kept, and the least recently used model is dropped first.
 //
 // Calls for the same model share one read. Each call stops waiting when its own context
-// ends, and the read is cancelled once no call is waiting for it, so it can't leak.
+// ends. Once no call is waiting, the read's context is cancelled and its result is dropped.
+// That stops a read that watches its context. One that doesn't, like a token request made
+// with the credentials' context, runs until it returns.
 type modelCache[V any] struct {
 	mu       sync.Mutex
 	capacity int
