@@ -145,7 +145,8 @@ func (m *Metrics) HTTPRequestDuration(value float64, attrs map[*Attribute]string
 	return histogram, err
 }
 
-// BatchCheckChecksRequested adds the number of checks passed to a BatchCheck call with MergeEquivalentChecks on.
+// BatchCheckChecksRequested adds the number of checks passed to a BatchCheck call with MergeEquivalentChecks on,
+// once the call is about to send them.
 func (m *Metrics) BatchCheckChecksRequested(value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
 	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED == nil {
 		return nil, nil

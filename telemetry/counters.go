@@ -22,7 +22,7 @@ var RequestCount = &Counter{
 
 var BatchCheckChecksRequested = &Counter{
 	Name:        METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED,
-	Description: "The total number of checks passed to BatchCheck with MergeEquivalentChecks on.",
+	Description: "The total number of checks passed to BatchCheck with MergeEquivalentChecks on, in calls that go on to send them. A call that fails before sending, for example because the model doesn't exist, isn't counted.",
 }
 
 var BatchCheckChecksSent = &Counter{
