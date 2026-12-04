@@ -203,10 +203,11 @@ func TestBatchCheckMerge_UsesTheStoreIdInTheOptionsForTheReadAndTheChecks(t *tes
 	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{StoreId: fgaSdk.ToPtr(mergeOtherStoreId)})
 
 	require.NoError(t, err)
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	assert.Equal(t, "/stores/"+mergeOtherStoreId+"/authorization-models/"+mergeModelId, server.modelReads[0].path)
-	assert.Equal(t, "/stores/"+mergeOtherStoreId+"/batch-check", server.batchRequests[0].path)
+	modelReads, batchRequests := server.requests()
+	require.Len(t, modelReads, 1)
+	require.Len(t, batchRequests, 1)
+	assert.Equal(t, "/stores/"+mergeOtherStoreId+"/authorization-models/"+mergeModelId, modelReads[0].path)
+	assert.Equal(t, "/stores/"+mergeOtherStoreId+"/batch-check", batchRequests[0].path)
 }
 
 func TestBatchCheckMerge_TheSharedReadKeepsItsOwnCopyOfTheHeaders(t *testing.T) {
@@ -241,10 +242,9 @@ func TestBatchCheckMerge_TheSharedReadKeepsItsOwnCopyOfTheHeaders(t *testing.T) 
 	release()
 
 	require.NoError(t, <-second)
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	require.Len(t, server.modelReads, 1)
-	assert.Equal(t, "first", server.modelReads[0].header.Get("X-Caller"))
+	modelReads, _ := server.requests()
+	require.Len(t, modelReads, 1)
+	assert.Equal(t, "first", modelReads[0].header.Get("X-Caller"))
 	assert.Empty(t, server.modelReads[0].header.Get("X-Other"))
 }
 
@@ -263,9 +263,9 @@ func TestBatchCheckMerge_SetStoreIdDuringTheCallDoesNotSplitIt(t *testing.T) {
 	release()
 
 	require.NoError(t, <-done)
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	assert.Equal(t, "/stores/"+mergeStoreId+"/batch-check", server.batchRequests[0].path)
+	_, batchRequests := server.requests()
+	require.Len(t, batchRequests, 1)
+	assert.Equal(t, "/stores/"+mergeStoreId+"/batch-check", batchRequests[0].path)
 }
 
 func TestBatchCheckMerge_SendsTheHeadersAndConsistency(t *testing.T) {
@@ -278,10 +278,11 @@ func TestBatchCheckMerge_SendsTheHeadersAndConsistency(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	server.mu.Lock()
-	assert.Equal(t, "1", server.modelReads[0].header.Get("X-Custom"))
-	assert.Equal(t, "1", server.batchRequests[0].header.Get("X-Custom"))
-	server.mu.Unlock()
+	modelReads, batchRequests := server.requests()
+	require.Len(t, modelReads, 1)
+	require.Len(t, batchRequests, 1)
+	assert.Equal(t, "1", modelReads[0].header.Get("X-Custom"))
+	assert.Equal(t, "1", batchRequests[0].header.Get("X-Custom"))
 	assert.Equal(t, fgaSdk.CONSISTENCYPREFERENCE_HIGHER_CONSISTENCY, server.sentBodies(t)[0].GetConsistency())
 }
 
@@ -379,10 +380,9 @@ func TestBatchCheckMerge_OptionOffIsUnchanged(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, 0, server.modelReadCount())
-			server.mu.Lock()
-			require.Len(t, server.batchRequests, 1)
-			assert.Equal(t, expectedBody, strings.TrimSpace(string(server.batchRequests[0].body)))
-			server.mu.Unlock()
+			_, batchRequests := server.requests()
+			require.Len(t, batchRequests, 1)
+			assert.Equal(t, expectedBody, strings.TrimSpace(string(batchRequests[0].body)))
 			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(response))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
@@ -485,8 +485,9 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 			if tc.wantStatus != "" {
 				expectedAttrs = withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: tc.wantStatus})
 			}
-			assert.Equal(t, counterAdd{value: 1, attrs: expectedAttrs}, fallbacks[0])
-			assert.Equal(t, []counterAdd{{value: 4, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT)[:1])
+			assert.Equal(t, []counterAdd{{value: 1, attrs: expectedAttrs}, {value: 1, attrs: expectedAttrs}}, fallbacks)
+			unmerged := counterAdd{value: 4, attrs: mergeTestAttributes}
+			assert.Equal(t, []counterAdd{unmerged, unmerged}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT))
 		})
 	}
 }
@@ -884,10 +885,8 @@ type issuerHandler func(w http.ResponseWriter, r *http.Request, release <-chan s
 // issuer that answers with handle.
 func runWithFailingIssuer(t *testing.T, merge bool, handle issuerHandler, options ...mergeClientOption) tokenFailureRun {
 	t.Helper()
-	var issuerRequests atomic.Int32
 	release := make(chan struct{})
 	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		issuerRequests.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
 		handle(w, r, release)
 	}))
@@ -895,8 +894,23 @@ func runWithFailingIssuer(t *testing.T, merge bool, handle issuerHandler, option
 	// Runs before issuer.Close, so a handler that waits for release can return.
 	t.Cleanup(func() { close(release) })
 
+	// Token requests are counted when the client sends them, not when the issuer gets them,
+	// so a request that times out before the issuer's handler runs still counts.
+	var issuerRequests atomic.Int32
+	issuerHost := issuer.Listener.Addr().String()
+	countIssuerRequests := func(config *ClientConfiguration) {
+		base := config.HTTPClient.Transport
+		config.HTTPClient.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Host == issuerHost {
+				issuerRequests.Add(1)
+			}
+			return base.RoundTrip(request)
+		})
+	}
+
 	server := newFakeFgaServer(t)
-	client := newMergeTestClient(t, server.server.URL, append([]mergeClientOption{withTokenIssuer(issuer.URL)}, options...)...)
+	options = append([]mergeClientOption{withTokenIssuer(issuer.URL)}, options...)
+	client := newMergeTestClient(t, server.server.URL, append(options, countIssuerRequests)...)
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 
@@ -1010,9 +1024,9 @@ func TestBatchCheckMerge_TheNextCallWorksAfterAFailedTokenRequest(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
-	server.mu.Lock()
-	assert.Equal(t, "Bearer token", server.modelReads[0].header.Get("Authorization"))
-	server.mu.Unlock()
+	modelReads, _ := server.requests()
+	require.Len(t, modelReads, 1)
+	assert.Equal(t, "Bearer token", modelReads[0].header.Get("Authorization"))
 }
 
 func TestBatchCheckMerge_FailsWhenTheModelReadCannotRenewTheToken(t *testing.T) {
