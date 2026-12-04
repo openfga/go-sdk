@@ -440,7 +440,8 @@ func (m mergeMetrics) modelCacheLookup(ctx _context.Context, hit bool) {
 	_, _ = m.metrics.ModelCacheLookup(ctx, 1, attrs)
 }
 
-// fallback records checks sent unmerged. status is the failed read's HTTP status, or 0.
+// fallback records a call that fell back to sending its checks unmerged. status is the
+// failed read's HTTP status, or 0.
 func (m mergeMetrics) fallback(ctx _context.Context, status int) {
 	if m.metrics == nil {
 		return
