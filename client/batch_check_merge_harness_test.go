@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,6 +190,14 @@ func (f *fakeFgaServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requests returns copies of the model reads and BatchCheck requests so far, so tests can
+// assert on them without holding the server's lock.
+func (f *fakeFgaServer) requests() (modelReads, batchRequests []recordedRequest) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.modelReads), slices.Clone(f.batchRequests)
+}
+
 func (f *fakeFgaServer) modelReadCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -307,15 +316,23 @@ func allowedByID(response *fgaSdk.BatchCheckResponse) map[string]bool {
 }
 
 // waitForModelReadWaiters returns once n calls wait for the client's read of key.
+// It fails the test if that doesn't happen within 10 seconds, for example because a call
+// returned before it started waiting.
 func waitForModelReadWaiters[V any](t *testing.T, cache *modelCache[V], key modelCacheKey, n int) {
 	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		cache.mu.Lock()
-		pending := cache.reads[key]
-		waiting := pending != nil && pending.waiters == n
+		waiters := -1
+		if pending := cache.reads[key]; pending != nil {
+			waiters = pending.waiters
+		}
 		cache.mu.Unlock()
-		if waiting {
+		if waiters == n {
 			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting for %d calls to wait for the read of %v: %d waiting (-1: no read)", n, key, waiters)
 		}
 		runtime.Gosched()
 	}
