@@ -167,30 +167,36 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	executorResponse, err := client.GetAPIExecutor().ExecuteWithDecode(ctx, request, &response)
 	if err != nil {
 		if tokenFailure.Marked() {
-			return nil, tokenRequestError{err: err}
+			return nil, readFailure{err: err, tokenFailed: true}
 		}
 		return nil, withResponseStatus(executorResponse, err)
 	}
 	return newModelAliases(response.AuthorizationModel)
 }
 
-// statusError is a failed model read that got an HTTP error status without an API error,
-// because the response body couldn't be read. It keeps the status, so a 401 or 403 still
-// fails the call, and a fallback still reports the status.
-type statusError struct {
-	status int
-	err    error
+// readFailure is a failed model read, with what its error alone can't tell:
+//   - tokenFailed: the SDK couldn't get an access token for it. When the http.Client's
+//     Timeout fires, the client hides the *oauth2.TokenError, so the read finds out with a
+//     tokenfailure.Marker instead.
+//   - status: the response's error status, when the response body couldn't be read and the
+//     executor returned a raw I/O error instead of an API error.
+//
+// The call fails with err, as it would with the option off.
+type readFailure struct {
+	err         error
+	tokenFailed bool
+	status      int
 }
 
-func (e statusError) Error() string {
+func (e readFailure) Error() string {
 	return e.err.Error()
 }
 
-func (e statusError) Unwrap() error {
+func (e readFailure) Unwrap() error {
 	return e.err
 }
 
-func (e statusError) ResponseStatusCode() int {
+func (e readFailure) ResponseStatusCode() int {
 	return e.status
 }
 
@@ -199,34 +205,14 @@ func withResponseStatus(response *fgaSdk.APIExecutorResponse, err error) error {
 	if response == nil || response.StatusCode < _nethttp.StatusMultipleChoices || responseStatusCode(err) != 0 {
 		return err
 	}
-	return statusError{status: response.StatusCode, err: err}
-}
-
-// tokenRequestError is a model read that failed because the SDK couldn't get an access
-// token for it. When the http.Client's Timeout fires, the client hides the
-// *oauth2.TokenError, so the read finds out with a tokenfailure.Marker instead. The call
-// fails with err, as it would with the option off.
-type tokenRequestError struct {
-	err error
-}
-
-func (e tokenRequestError) Error() string {
-	return e.err.Error()
-}
-
-func (e tokenRequestError) Unwrap() error {
-	return e.err
+	return readFailure{err: err, status: response.StatusCode}
 }
 
 // readError returns the error a call fails with: the read's own error.
 func readError(err error) error {
-	var tokenErr tokenRequestError
-	if errors.As(err, &tokenErr) {
-		return tokenErr.err
-	}
-	var statusErr statusError
-	if errors.As(err, &statusErr) {
-		return statusErr.err
+	var failure readFailure
+	if errors.As(err, &failure) {
+		return failure.err
 	}
 	return err
 }
@@ -247,18 +233,17 @@ func newModelAliases(model *fgaSdk.AuthorizationModel) (*equivalentchecks.Aliase
 // the checks unmerged. Without a token, or if the store or model doesn't exist, BatchCheck
 // would fail too. Falling back on a 401 or 403 would hide wrong credentials.
 func modelReadFailsCall(err error) bool {
-	var tokenRequestErr tokenRequestError
+	var failure readFailure
 	var tokenErr *oauth2.TokenError
 	var authErr fgaSdk.FgaApiAuthenticationError
-	var statusErr statusError
 	var notFoundErr fgaSdk.FgaApiNotFoundError
 	var validationErr fgaSdk.FgaApiValidationError
 
 	switch {
-	case errors.As(err, &tokenRequestErr), errors.As(err, &tokenErr), errors.As(err, &authErr):
+	case errors.As(err, &failure):
+		return failure.tokenFailed || failure.status == _nethttp.StatusUnauthorized || failure.status == _nethttp.StatusForbidden
+	case errors.As(err, &tokenErr), errors.As(err, &authErr):
 		return true
-	case errors.As(err, &statusErr):
-		return statusErr.status == _nethttp.StatusUnauthorized || statusErr.status == _nethttp.StatusForbidden
 	case errors.As(err, &notFoundErr):
 		return notFoundErr.ResponseCode() == fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND
 	case errors.As(err, &validationErr):
@@ -285,32 +270,29 @@ func resolveChecks(aliases *equivalentchecks.Aliases, checks []ClientBatchCheckI
 		}
 	}()
 
-	groups = aliases.Resolve(toEquivalentChecks(checks))
-	if err := checkGroups(groups, len(checks)); err != nil {
-		return nil, err
-	}
-	return groups, nil
+	return checkedGroups(aliases.Resolve(toEquivalentChecks(checks)), len(checks))
 }
 
-func checkGroups(groups []equivalentchecks.Group, checks int) error {
+// checkedGroups returns groups if they hold each of the checks exactly once, or an error.
+func checkedGroups(groups []equivalentchecks.Group, checks int) ([]equivalentchecks.Group, error) {
 	seen := make([]bool, checks)
 	count := 0
 	for _, group := range groups {
 		if len(group.Members) == 0 {
-			return errors.New("equivalentchecks.Resolve returned an empty group")
+			return nil, errors.New("equivalentchecks.Resolve returned an empty group")
 		}
 		for _, member := range group.Members {
 			if member < 0 || member >= checks || seen[member] {
-				return fmt.Errorf("equivalentchecks.Resolve returned check %d in the wrong place", member)
+				return nil, fmt.Errorf("equivalentchecks.Resolve returned check %d in the wrong place", member)
 			}
 			seen[member] = true
 			count++
 		}
 	}
 	if count != checks {
-		return fmt.Errorf("equivalentchecks.Resolve grouped %d of %d checks", count, checks)
+		return nil, fmt.Errorf("equivalentchecks.Resolve grouped %d of %d checks", count, checks)
 	}
-	return nil
+	return groups, nil
 }
 
 // toEquivalentChecks converts the checks for Resolve. Values are passed through as they are,

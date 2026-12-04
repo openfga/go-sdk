@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -703,7 +704,7 @@ func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
 			if tc.failsCall {
 				// The same error as with the option off, and nothing sent.
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-				assert.False(t, errors.As(err, &statusError{}), "the call returns the read's own error")
+				assert.False(t, errors.As(err, &readFailure{}), "the call returns the read's own error")
 				assert.Equal(t, 0, server.batchRequestCount())
 				assert.Empty(t, logs.warnings())
 				assert.Empty(t, fallbacks)
@@ -986,7 +987,7 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestTimesOut(t *tes
 			}
 			assert.Equal(t, tc.issuerRequests, off.issuerRequests)
 			assert.Equal(t, off.issuerRequests, on.issuerRequests)
-			assert.False(t, errors.As(on.err, &tokenRequestError{}), "the call returns the read's own error")
+			assert.False(t, errors.As(on.err, &readFailure{}), "the call returns the read's own error")
 		})
 	}
 }
@@ -1315,7 +1316,7 @@ func TestResolveChecks_RecoversFromAPanic(t *testing.T) {
 	assert.Nil(t, groups)
 }
 
-func TestCheckGroups(t *testing.T) {
+func TestCheckedGroups(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -1333,11 +1334,13 @@ func TestCheckGroups(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := checkGroups(tc.groups, 3)
+			groups, err := checkedGroups(tc.groups, 3)
 			if tc.valid {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+				assert.Equal(t, tc.groups, groups)
 			} else {
 				assert.Error(t, err)
+				assert.Nil(t, groups)
 			}
 		})
 	}
@@ -1389,4 +1392,52 @@ func TestNewModelAliases(t *testing.T) {
 
 	_, err = newModelAliases(nil)
 	assert.Error(t, err)
+
+	// A model decoded from JSON always encodes again, but one built in code might not.
+	unencodable := &fgaSdk.AuthorizationModel{TypeDefinitions: []fgaSdk.TypeDefinition{{
+		Type:      "document",
+		Relations: &map[string]fgaSdk.Userset{"viewer": {This: &map[string]interface{}{"x": math.NaN()}}},
+	}}}
+	_, err = newModelAliases(unencodable)
+	var unsupported *json.UnsupportedValueError
+	assert.ErrorAs(t, err, &unsupported)
+}
+
+// customMetrics is an app's own telemetry.MetricsInterface. The merge metrics are only on
+// *telemetry.Metrics, so they aren't recorded with it.
+type customMetrics struct {
+	telemetry.MetricsInterface
+}
+
+func TestBatchCheckMerge_WorksWithACustomMetricsImplementation(t *testing.T) {
+	server := newFakeFgaServer(t)
+	server.modelStatus = http.StatusTooManyRequests
+	client := newMergeTestClient(t, server.server.URL)
+	recordLogs(t)
+	meter := recordMetrics(t, client)
+	instance := telemetry.Get(telemetry.TelemetryFactoryParameters{Configuration: client.GetConfig().Telemetry})
+	builtIn := instance.Metrics
+	instance.Metrics = customMetrics{builtIn}
+	t.Cleanup(func() { instance.Metrics = builtIn })
+
+	// The first call falls back, the second merges.
+	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.NoError(t, err)
+	server.mu.Lock()
+	server.modelStatus = 0
+	server.mu.Unlock()
+	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.NoError(t, err)
+
+	assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
+	for _, name := range []string{
+		telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT,
+	} {
+		assert.Empty(t, meter.adds(name), name)
+	}
+	// The app's implementation still gets the SDK's other metrics.
+	assert.NotEmpty(t, meter.adds(telemetry.METRIC_COUNTER_REQUEST_COUNT))
 }

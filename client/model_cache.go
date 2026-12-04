@@ -60,7 +60,8 @@ func newModelCache[V any](capacity int) *modelCache[V] {
 
 // lookup returns the cached value for key, or reads it with read. hit is true only if the
 // value was already cached: a call that waits for a read in flight is a miss. Every call
-// waiting for a read gets its result, including its error.
+// still waiting when a read ends gets its result, including its error. A call whose context
+// ends first gets the context's error.
 //
 // A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
 func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read modelReader[V]) (value V, hit bool, err error) {
@@ -89,11 +90,6 @@ func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read mod
 	case <-pending.done:
 		return pending.value, false, pending.err
 	case <-ctx.Done():
-		select {
-		case <-pending.done:
-			return pending.value, false, pending.err
-		default:
-		}
 		c.leave(key, pending)
 		return value, false, ctx.Err()
 	}
@@ -160,12 +156,9 @@ func (c *modelCache[V]) leave(key modelCacheKey, pending *modelRead[V]) {
 	}
 }
 
+// storeLocked adds a model that isn't cached yet. A read starts only when the model isn't
+// cached, and only one read per model is registered at a time, so it can't be cached already.
 func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
-	if element, ok := c.entries[key]; ok {
-		element.Value.(*modelCacheEntry[V]).value = value
-		c.order.MoveToFront(element)
-		return
-	}
 	c.entries[key] = c.order.PushFront(&modelCacheEntry[V]{key: key, value: value})
 	for c.order.Len() > c.capacity {
 		oldest := c.order.Back()
