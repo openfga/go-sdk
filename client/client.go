@@ -161,14 +161,17 @@ type BatchCheckOptions struct {
 	// define can_share: can_view) and exact repeats. nil or false leaves it off.
 	//
 	// It needs an authorization model ID, in these options or on the client, and read access
-	// to that model. The client reads each model once and keeps it, so create the client once
-	// and reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$,
-	// as with the option off.
+	// to that model. The client keeps up to 32 models it has read, dropping the least recently
+	// used one, and reads a model again when it doesn't have it. So create the client once and
+	// reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
+	// the option off.
 	//
 	// The call fails before anything is sent if the SDK can't get an access token, the store
 	// or model doesn't exist, or reading the model returns a 401 or 403. If the model read
-	// fails for another reason, like a 429, a 5xx, a timeout or a network error, the checks
-	// are sent unmerged and a warning is logged with log/slog. The model read isn't retried.
+	// fails for another reason, like a 429, a 5xx, an HTTP client timeout or a network error,
+	// the checks are sent unmerged and a warning is logged with log/slog. The model read isn't
+	// retried. If the call's context ends first, the call returns the context's error and
+	// sends nothing.
 	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 
