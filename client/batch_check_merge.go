@@ -181,7 +181,8 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 //   - status: the response's error status, when the response body couldn't be read and the
 //     executor returned a raw I/O error instead of an API error.
 //
-// The call fails with err, as it would with the option off.
+// The call fails with err, as it would with the option off: readError takes it out, so a
+// readFailure never leaves the merge path and has no Unwrap.
 type readFailure struct {
 	err         error
 	tokenFailed bool
@@ -190,10 +191,6 @@ type readFailure struct {
 
 func (e readFailure) Error() string {
 	return e.err.Error()
-}
-
-func (e readFailure) Unwrap() error {
-	return e.err
 }
 
 func (e readFailure) ResponseStatusCode() int {
