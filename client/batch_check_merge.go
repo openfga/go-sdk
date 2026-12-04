@@ -107,7 +107,7 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, storeId
 	aliases, hit, err := client.modelCache.lookup(ctx, key, func(readCtx _context.Context) (*equivalentchecks.Aliases, error) {
 		return client.loadModelAliases(readCtx, key, headers)
 	})
-	metrics.modelCacheLookup(hit)
+	metrics.modelCacheLookup(ctx, hit)
 
 	var groups []equivalentchecks.Group
 	switch {
@@ -120,17 +120,17 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, storeId
 			slog.WarnContext(ctx, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.",
 				"store_id", storeId, "authorization_model_id", authorizationModelId, "error", err)
 			groups = unmergedGroups(checks)
-			metrics.fallback(0)
+			metrics.fallback(ctx, 0)
 		}
 	case modelReadFailsCall(err):
 		return nil, readError(err)
 	default:
 		groups = unmergedGroups(checks)
-		metrics.fallback(responseStatusCode(err))
+		metrics.fallback(ctx, responseStatusCode(err))
 	}
 
 	// Every chunk is sent even if another one fails, so count them before sending.
-	metrics.checks(len(checks), len(groups))
+	metrics.checks(ctx, len(checks), len(groups))
 	return groups, nil
 }
 
@@ -447,7 +447,7 @@ func (m mergeMetrics) attributes() map[*telemetry.Attribute]string {
 	}
 }
 
-func (m mergeMetrics) modelCacheLookup(hit bool) {
+func (m mergeMetrics) modelCacheLookup(ctx _context.Context, hit bool) {
 	if m.metrics == nil {
 		return
 	}
@@ -456,11 +456,11 @@ func (m mergeMetrics) modelCacheLookup(hit bool) {
 	if hit {
 		attrs[telemetry.FGAClientModelCacheResult] = "hit"
 	}
-	_, _ = m.metrics.ModelCacheLookup(1, attrs)
+	_, _ = m.metrics.ModelCacheLookup(ctx, 1, attrs)
 }
 
 // fallback records checks sent unmerged. status is the failed read's HTTP status, or 0.
-func (m mergeMetrics) fallback(status int) {
+func (m mergeMetrics) fallback(ctx _context.Context, status int) {
 	if m.metrics == nil {
 		return
 	}
@@ -468,13 +468,13 @@ func (m mergeMetrics) fallback(status int) {
 	if status != 0 {
 		attrs[telemetry.HTTPResponseStatusCode] = strconv.Itoa(status)
 	}
-	_, _ = m.metrics.BatchCheckMergeFallback(1, attrs)
+	_, _ = m.metrics.BatchCheckMergeFallback(ctx, 1, attrs)
 }
 
-func (m mergeMetrics) checks(requested int, sent int) {
+func (m mergeMetrics) checks(ctx _context.Context, requested int, sent int) {
 	if m.metrics == nil {
 		return
 	}
-	_, _ = m.metrics.BatchCheckChecksRequested(int64(requested), m.attributes())
-	_, _ = m.metrics.BatchCheckChecksSent(int64(sent), m.attributes())
+	_, _ = m.metrics.BatchCheckChecksRequested(ctx, int64(requested), m.attributes())
+	_, _ = m.metrics.BatchCheckChecksSent(ctx, int64(sent), m.attributes())
 }
