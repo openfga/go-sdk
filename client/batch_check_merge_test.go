@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1044,6 +1045,98 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestTimesOut(t *tes
 			assert.False(t, errors.As(on.err, &readFailure{}), "the call returns the read's own error")
 		})
 	}
+}
+
+// liveModelReads counts the goroutines running a model cache read.
+func liveModelReads() int {
+	stacks := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(stacks, true)
+		if n < len(stacks) {
+			stacks = stacks[:n]
+			break
+		}
+		stacks = make([]byte, 2*len(stacks))
+	}
+	reads := 0
+	for _, goroutine := range strings.Split(string(stacks), "\n\n") {
+		if strings.Contains(goroutine, "client.(*modelCache[...]).run(") {
+			reads++
+		}
+	}
+	return reads
+}
+
+// waitForNoModelReads returns once no goroutine runs a model cache read, or fails the test
+// after 10 seconds.
+func waitForNoModelReads(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for liveModelReads() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d model reads still running", liveModelReads())
+		}
+		runtime.Gosched()
+	}
+}
+
+// The token source ignores the request's context and holds its lock while it waits for the
+// issuer. Calls that give up must not each leave a model read behind.
+func TestBatchCheckMerge_OneModelReadWhileTheTokenIssuerStalls(t *testing.T) {
+	const calls = 20
+	recovered := make(chan struct{})
+	var recoverOnce sync.Once
+	recoverIssuer := func() { recoverOnce.Do(func() { close(recovered) }) }
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-recovered
+		issueToken(3600)(w)
+	}))
+	t.Cleanup(issuer.Close)
+	t.Cleanup(recoverIssuer) // runs first, so the issuer's handler can return
+	server := newFakeFgaServer(t)
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.URL))
+	recordLogs(t)
+	key := modelCacheKey{mergeStoreId, mergeModelId}
+
+	for range calls {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
+			done <- err
+		}()
+		waitForModelReadWaiters(t, client.modelCache, key, 1)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	}
+	t.Logf("model reads running after %d cancelled calls: %d", calls, liveModelReads())
+	assert.Equal(t, 1, liveModelReads(), "one read per model, however many calls gave up")
+
+	// A call that waits for the cancelled read, without giving up, falls back once the
+	// issuer recovers: the read gets its token but no longer sends its request.
+	joined := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+		joined <- err
+	}()
+	waitForModelReadWaiters(t, client.modelCache, key, 1)
+	logs := recordLogs(t)
+	meter := recordMetrics(t, client)
+	recoverIssuer()
+	require.NoError(t, <-joined)
+	assert.Equal(t, unmergedSent, server.sentChecks(t))
+	warnings := logs.warnings()
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0]["msg"], "was cancelled")
+	assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+
+	// The next call reads the model and merges.
+	waitForNoModelReads(t)
+	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, server.modelReadCount(), "the cancelled read never reached the server")
+	assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
 }
 
 func TestBatchCheckMerge_TheTokenRequestKeepsTheClientsRetries(t *testing.T) {

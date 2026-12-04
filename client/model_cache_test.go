@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,35 +159,116 @@ func TestModelCache_CancelledWaiterLeavesTheReadToOthers(t *testing.T) {
 	assert.Equal(t, int32(1), reader.calls.Load())
 }
 
+// waitForNoRead returns once no read of key is registered, or fails the test after 10
+// seconds.
+func waitForNoRead(t *testing.T, cache *modelCache[string], key modelCacheKey) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cache.mu.Lock()
+		_, reading := cache.reads[key]
+		cache.mu.Unlock()
+		if !reading {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the read of %v is still registered", key)
+		}
+		runtime.Gosched()
+	}
+}
+
 func TestModelCache_LastWaiterLeavingCancelsTheRead(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
-	// This read ignores its release channel and succeeds once it's cancelled, to show that
-	// an abandoned read's result is dropped even when it succeeds.
-	readEnded := make(chan struct{})
-	abandoned := func(ctx context.Context) (string, error) {
-		<-ctx.Done()
-		defer close(readEnded)
-		return "stale", nil
-	}
+	reads := &testModelReader{release: make(chan struct{})} // never released: only cancelling ends it
 
 	ctx, cancel := context.WithCancel(context.Background())
-	leaving := lookupAsync(ctx, cache, testModelKey, abandoned)
+	leaving := lookupAsync(ctx, cache, testModelKey, reads.read)
 	waitForModelReadWaiters(t, cache, testModelKey, 1)
 	cancel()
 
 	got := <-leaving
 	assert.ErrorIs(t, got.err, context.Canceled)
-	<-readEnded
+	waitForNoRead(t, cache, testModelKey)
 
-	// The next call reads again instead of joining the cancelled read or using its result.
+	// The cancelled read failed, so the next call reads again.
 	fresh := &testModelReader{value: "fresh"}
 	value, hit, err := cache.lookup(context.Background(), testModelKey, fresh.read)
 	require.NoError(t, err)
 	assert.False(t, hit)
 	assert.Equal(t, "fresh", value)
+	assert.Equal(t, int32(1), reads.calls.Load())
 	assert.Equal(t, int32(1), fresh.calls.Load())
+}
+
+// ignoresContext returns a read that doesn't watch its context, like a token request made
+// with the credentials' context: it returns only when release is closed.
+func ignoresContext(calls *atomic.Int32, release <-chan struct{}, value string, err error) modelReader[string] {
+	return func(context.Context) (string, error) {
+		calls.Add(1)
+		<-release
+		return value, err
+	}
+}
+
+func TestModelCache_OneReadPerModelUntilItReturns(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	read := ignoresContext(&calls, release, "", errors.New("issuer down"))
+
+	// Calls that give up don't each leave a read behind: they wait for the one in flight.
+	for range 5 {
+		ctx, cancel := context.WithCancel(context.Background())
+		leaving := lookupAsync(ctx, cache, testModelKey, read)
+		waitForModelReadWaiters(t, cache, testModelKey, 1)
+		cancel()
+		assert.ErrorIs(t, (<-leaving).err, context.Canceled)
+	}
+	assert.Equal(t, int32(1), calls.Load())
+
+	// A call that comes in after every caller left waits for that read, and gets
+	// errReadCancelled when it fails, not a context error it didn't cause.
+	joined := lookupAsync(context.Background(), cache, testModelKey, read)
+	waitForModelReadWaiters(t, cache, testModelKey, 1)
+	close(release)
+	got := <-joined
+	assert.ErrorIs(t, got.err, errReadCancelled)
+	assert.NotErrorIs(t, got.err, context.Canceled)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// The failure isn't kept: the next call reads again.
+	fresh := &testModelReader{value: "fresh"}
+	value, _, err := cache.lookup(context.Background(), testModelKey, fresh.read)
+	require.NoError(t, err)
+	assert.Equal(t, "fresh", value)
+}
+
+func TestModelCache_ACancelledReadThatSucceedsIsKept(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize)
+	var calls atomic.Int32
+	release := make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	leaving := lookupAsync(ctx, cache, testModelKey, ignoresContext(&calls, release, "late", nil))
+	waitForModelReadWaiters(t, cache, testModelKey, 1)
+	cancel()
+	assert.ErrorIs(t, (<-leaving).err, context.Canceled)
+
+	close(release)
+	waitForNoRead(t, cache, testModelKey)
+
+	value, hit, err := cache.lookup(context.Background(), testModelKey, (&testModelReader{}).read)
+	require.NoError(t, err)
+	assert.True(t, hit, "a model is the same whoever asked for it, so a late success is kept")
+	assert.Equal(t, "late", value)
+	assert.Equal(t, int32(1), calls.Load())
 }
 
 func TestModelCache_DoesNotReadForACancelledContext(t *testing.T) {
