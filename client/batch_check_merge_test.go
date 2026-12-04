@@ -546,6 +546,60 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
 
+// sharedListContext returns a context whose value is a list holding the same list twice,
+// built up levels deep: levels slices in Go, but 2^levels leaves in JSON.
+func sharedListContext(levels int) *map[string]interface{} {
+	var value any = "leaf"
+	for range levels {
+		value = []any{value, value}
+	}
+	return &map[string]interface{}{"value": value}
+}
+
+// A context too big to compare isn't walked value by value: Resolve gives up at a fixed
+// number of values, and the checks are sent unmerged.
+func TestBatchCheckMerge_DoesNotMergeAContextBuiltFromSharedReferences(t *testing.T) {
+	t.Run("too big to compare", func(t *testing.T) {
+		// 2^16 leaves and 2^16 - 1 lists: with the context itself, 131,072 values, more than
+		// Resolve compares (100,000), and still quick to encode.
+		server := newFakeFgaServer(t)
+		client := newMergeTestClient(t, server.server.URL)
+		checks := []ClientBatchCheckItem{
+			{User: "user:anne", Relation: "viewer", Object: "document:1", CorrelationId: "a", Context: sharedListContext(16)},
+			{User: "user:anne", Relation: "viewer", Object: "document:1", CorrelationId: "b", Context: sharedListContext(16)},
+		}
+
+		response, err := mergedBatchCheck(client, checks, BatchCheckOptions{})
+
+		require.NoError(t, err)
+		// Exact repeats otherwise merge into one check.
+		assert.Equal(t, []sentCheck{{"a", "viewer"}, {"b", "viewer"}}, server.sentChecks(t))
+		assert.Len(t, response.GetResult(), 2)
+	})
+
+	t.Run("2^50 leaves", func(t *testing.T) {
+		// Far too big to send, so only grouping is checked: it returns rather than walking
+		// every leaf.
+		var model fgaSdk.AuthorizationModel
+		require.NoError(t, json.Unmarshal([]byte(mergeTestModel), &model))
+		aliases, err := newModelAliases(&model)
+		require.NoError(t, err)
+		context := sharedListContext(50)
+		checks := []ClientBatchCheckItem{
+			{User: "user:anne", Relation: "viewer", Object: "document:1", CorrelationId: "a", Context: context},
+			{User: "user:anne", Relation: "can_view", Object: "document:1", CorrelationId: "b", Context: context},
+		}
+
+		groups, err := resolveChecks(aliases, checks)
+
+		require.NoError(t, err)
+		assert.Equal(t, []equivalentchecks.Group{
+			{CorrelationID: "a", Relation: "viewer", Members: []int{0}},
+			{CorrelationID: "b", Relation: "viewer", Members: []int{1}},
+		}, groups)
+	})
+}
+
 func TestBatchCheckMerge_SendsUnmergedWhenGroupingFails(t *testing.T) {
 	server := newFakeFgaServer(t)
 	client := newMergeTestClient(t, server.server.URL)
