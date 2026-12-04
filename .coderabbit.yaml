@@ -260,7 +260,5 @@ reviews:
     drafts: false
 
 knowledge_base:
-  repo_info:
-    path: "AGENTS.md"
   learnings:
-    scope: repository
+    scope: local
