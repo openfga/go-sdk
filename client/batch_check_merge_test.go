@@ -1195,6 +1195,30 @@ func TestBatchCheckMerge_RecordsTelemetry(t *testing.T) {
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 }
 
+func TestBatchCheckMerge_RecordsMetricsWithTheCallsContext(t *testing.T) {
+	server := newFakeFgaServer(t)
+	server.modelStatus = http.StatusTooManyRequests
+	client := newMergeTestClient(t, server.server.URL)
+	recordLogs(t)
+	meter := recordMetrics(t, client)
+	type key struct{}
+	ctx := context.WithValue(context.Background(), key{}, "call")
+
+	_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
+
+	require.NoError(t, err)
+	for _, name := range []string{
+		telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED,
+		telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT,
+	} {
+		contexts := meter.contexts(name)
+		require.Len(t, contexts, 1, name)
+		assert.Equal(t, "call", contexts[0].Value(key{}), name)
+	}
+}
+
 func TestBatchCheckMerge_ParallelCallsWaitingForARead(t *testing.T) {
 	// A call that waits for another call's read counts a miss.
 	server := newFakeFgaServer(t)

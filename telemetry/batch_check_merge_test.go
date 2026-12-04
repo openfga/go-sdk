@@ -13,6 +13,7 @@ import (
 )
 
 type recordedAdd struct {
+	ctx   context.Context
 	value int64
 	attrs attribute.Set
 }
@@ -24,10 +25,10 @@ type recordingCounter struct {
 	adds []recordedAdd
 }
 
-func (c *recordingCounter) Add(_ context.Context, value int64, opts ...metric.AddOption) {
+func (c *recordingCounter) Add(ctx context.Context, value int64, opts ...metric.AddOption) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.adds = append(c.adds, recordedAdd{value: value, attrs: metric.NewAddConfig(opts).Attributes()})
+	c.adds = append(c.adds, recordedAdd{ctx: ctx, value: value, attrs: metric.NewAddConfig(opts).Attributes()})
 }
 
 type recordingMeter struct {
@@ -156,7 +157,7 @@ func TestBatchCheckMergeMetrics_RecordValuesAndAttributes(t *testing.T) {
 		{
 			name: METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED,
 			record: func(m *Metrics, a map[*Attribute]string) (metric.Int64Counter, error) {
-				return m.BatchCheckChecksRequested(7, a)
+				return m.BatchCheckChecksRequested(context.Background(), 7, a)
 			},
 			value: 7,
 			// The cache result isn't enabled for this counter, so it's dropped.
@@ -169,7 +170,7 @@ func TestBatchCheckMergeMetrics_RecordValuesAndAttributes(t *testing.T) {
 		{
 			name: METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT,
 			record: func(m *Metrics, a map[*Attribute]string) (metric.Int64Counter, error) {
-				return m.BatchCheckChecksSent(3, a)
+				return m.BatchCheckChecksSent(context.Background(), 3, a)
 			},
 			value: 3,
 			attrs: with(nil),
@@ -181,7 +182,7 @@ func TestBatchCheckMergeMetrics_RecordValuesAndAttributes(t *testing.T) {
 		{
 			name: METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK,
 			record: func(m *Metrics, a map[*Attribute]string) (metric.Int64Counter, error) {
-				return m.BatchCheckMergeFallback(1, a)
+				return m.BatchCheckMergeFallback(context.Background(), 1, a)
 			},
 			value: 1,
 			attrs: with(map[*Attribute]string{HTTPResponseStatusCode: "429"}),
@@ -194,7 +195,7 @@ func TestBatchCheckMergeMetrics_RecordValuesAndAttributes(t *testing.T) {
 		{
 			name: METRIC_COUNTER_MODEL_CACHE_LOOKUP,
 			record: func(m *Metrics, a map[*Attribute]string) (metric.Int64Counter, error) {
-				return m.ModelCacheLookup(1, a)
+				return m.ModelCacheLookup(context.Background(), 1, a)
 			},
 			value: 1,
 			attrs: with(map[*Attribute]string{FGAClientModelCacheResult: "miss"}),
@@ -231,16 +232,16 @@ func TestBatchCheckMergeMetrics_Disabled(t *testing.T) {
 
 	record := map[string]func(m *Metrics) (metric.Int64Counter, error){
 		METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED: func(m *Metrics) (metric.Int64Counter, error) {
-			return m.BatchCheckChecksRequested(1, map[*Attribute]string{})
+			return m.BatchCheckChecksRequested(context.Background(), 1, map[*Attribute]string{})
 		},
 		METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT: func(m *Metrics) (metric.Int64Counter, error) {
-			return m.BatchCheckChecksSent(1, map[*Attribute]string{})
+			return m.BatchCheckChecksSent(context.Background(), 1, map[*Attribute]string{})
 		},
 		METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK: func(m *Metrics) (metric.Int64Counter, error) {
-			return m.BatchCheckMergeFallback(1, map[*Attribute]string{})
+			return m.BatchCheckMergeFallback(context.Background(), 1, map[*Attribute]string{})
 		},
 		METRIC_COUNTER_MODEL_CACHE_LOOKUP: func(m *Metrics) (metric.Int64Counter, error) {
-			return m.ModelCacheLookup(1, map[*Attribute]string{})
+			return m.ModelCacheLookup(context.Background(), 1, map[*Attribute]string{})
 		},
 	}
 
@@ -263,11 +264,45 @@ func TestBatchCheckMergeMetrics_NilConfiguration(t *testing.T) {
 
 	metrics, meter := newRecordingMetrics(nil)
 
-	_, err := metrics.ModelCacheLookup(1, map[*Attribute]string{FGAClientModelCacheResult: "hit"})
+	_, err := metrics.ModelCacheLookup(context.Background(), 1, map[*Attribute]string{FGAClientModelCacheResult: "hit"})
 	require.NoError(t, err)
 
 	recorded := meter.counters[METRIC_COUNTER_MODEL_CACHE_LOOKUP]
 	require.NotNil(t, recorded)
 	require.Len(t, recorded.adds, 1)
 	assert.Equal(t, 0, recorded.adds[0].attrs.Len())
+}
+
+func TestBatchCheckMergeMetrics_RecordWithTheCallersContext(t *testing.T) {
+	t.Parallel()
+
+	type key struct{}
+	ctx := context.WithValue(context.Background(), key{}, "call")
+	record := map[string]func(m *Metrics) (metric.Int64Counter, error){
+		METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED: func(m *Metrics) (metric.Int64Counter, error) {
+			return m.BatchCheckChecksRequested(ctx, 1, map[*Attribute]string{})
+		},
+		METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT: func(m *Metrics) (metric.Int64Counter, error) {
+			return m.BatchCheckChecksSent(ctx, 1, map[*Attribute]string{})
+		},
+		METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK: func(m *Metrics) (metric.Int64Counter, error) {
+			return m.BatchCheckMergeFallback(ctx, 1, map[*Attribute]string{})
+		},
+		METRIC_COUNTER_MODEL_CACHE_LOOKUP: func(m *Metrics) (metric.Int64Counter, error) {
+			return m.ModelCacheLookup(ctx, 1, map[*Attribute]string{})
+		},
+	}
+
+	for name, recordFn := range record {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			metrics, meter := newRecordingMetrics(DefaultTelemetryConfiguration().Metrics)
+			_, err := recordFn(metrics)
+			require.NoError(t, err)
+
+			require.Len(t, meter.counters[name].adds, 1)
+			assert.Equal(t, "call", meter.counters[name].adds[0].ctx.Value(key{}))
+		})
+	}
 }

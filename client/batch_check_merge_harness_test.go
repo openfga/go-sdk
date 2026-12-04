@@ -391,11 +391,12 @@ type counterAdd struct {
 
 type recordingCounter struct {
 	noop.Int64Counter
-	mu   sync.Mutex
-	adds []counterAdd
+	mu       sync.Mutex
+	adds     []counterAdd
+	contexts []context.Context
 }
 
-func (c *recordingCounter) Add(_ context.Context, value int64, options ...metric.AddOption) {
+func (c *recordingCounter) Add(ctx context.Context, value int64, options ...metric.AddOption) {
 	set := metric.NewAddConfig(options).Attributes()
 	attrs := map[string]string{}
 	for _, kv := range set.ToSlice() {
@@ -404,6 +405,7 @@ func (c *recordingCounter) Add(_ context.Context, value int64, options ...metric
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.adds = append(c.adds, counterAdd{value: value, attrs: attrs})
+	c.contexts = append(c.contexts, ctx)
 }
 
 type recordingMeter struct {
@@ -434,6 +436,19 @@ func (m *recordingMeter) adds(name string) []counterAdd {
 	counter.mu.Lock()
 	defer counter.mu.Unlock()
 	return append([]counterAdd(nil), counter.adds...)
+}
+
+// contexts returns the context of each measurement of a counter.
+func (m *recordingMeter) contexts(name string) []context.Context {
+	m.mu.Lock()
+	counter := m.counters[name]
+	m.mu.Unlock()
+	if counter == nil {
+		return nil
+	}
+	counter.mu.Lock()
+	defer counter.mu.Unlock()
+	return append([]context.Context(nil), counter.contexts...)
 }
 
 // recordMetrics sends the client's metrics to a recording meter.
