@@ -39,7 +39,7 @@ func TestBatchCheckMerge_MergesAliasesAndCopiesTheAnswerBack(t *testing.T) {
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
 	assert.Equal(t, mergeModelId, server.sentBodies(t)[0].GetAuthorizationModelId())
-	assert.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": false}, allowedByID(response))
+	assert.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": false}, allowedByID(t, response))
 	for id, result := range response.GetResult() {
 		assert.Nil(t, result.Error, id)
 	}
@@ -96,7 +96,7 @@ func TestBatchCheckMerge_ReadsTheModelOnceForParallelAndLaterCalls(t *testing.T)
 
 	for i := range calls {
 		require.NoError(t, errs[i])
-		assert.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": false}, allowedByID(responses[i]))
+		assert.Equal(t, map[string]bool{"a": true, "b": true, "c": true, "d": false}, allowedByID(t, responses[i]))
 	}
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Equal(t, calls, server.batchRequestCount())
@@ -384,7 +384,7 @@ func TestBatchCheckMerge_OptionOffIsUnchanged(t *testing.T) {
 			_, batchRequests := server.requests()
 			require.Len(t, batchRequests, 1)
 			assert.Equal(t, expectedBody, strings.TrimSpace(string(batchRequests[0].body)))
-			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(response))
+			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
 		})
@@ -462,7 +462,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 			}
 			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), unmergedSent...), server.sentChecks(t))
 			for _, response := range []*fgaSdk.BatchCheckResponse{first, second} {
-				assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(response))
+				assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
 			}
 
 			// One warning per failed read, with the store, model and status.
@@ -615,7 +615,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenGroupingFails(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, server.modelReadCount())
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
-	assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(response))
+	assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
 	warnings := logs.warnings()
 	require.Len(t, warnings, 1)
 	assert.Equal(t, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.", warnings[0]["msg"])
