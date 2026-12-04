@@ -185,16 +185,14 @@ func (m *Metrics) ModelCacheLookup(ctx context.Context, value int64, attrs map[*
 // addToCounter records with ctx, so a span in it can be attached to the measurement.
 func (m *Metrics) addToCounter(ctx context.Context, counter *Counter, value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
 	instrument, err := m.GetCounter(counter.Name, counter.Description)
-	if err != nil {
-		return instrument, err
+
+	if err == nil {
+		set, err := m.PrepareAttributes(counter, attrs, m.Configuration)
+
+		if err == nil {
+			instrument.Add(ctx, value, metric.WithAttributeSet(set))
+		}
 	}
 
-	set, err := m.PrepareAttributes(counter, attrs, m.Configuration)
-	if err != nil {
-		return instrument, err
-	}
-
-	instrument.Add(ctx, value, metric.WithAttributeSet(set))
-
-	return instrument, nil
+	return instrument, err
 }
