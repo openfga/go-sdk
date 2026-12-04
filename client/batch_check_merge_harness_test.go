@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -92,6 +93,8 @@ type fakeFgaServer struct {
 	modelBody   string
 	// modelGate, if set, holds every model read until it's closed.
 	modelGate chan struct{}
+	// modelBodyCut, if set, cuts the model read's body short, so reading it fails.
+	modelBodyCut bool
 	// batchStatus returns the status of the nth BatchCheck request (from 1), or 0 for 200.
 	batchStatus func(n int) int
 	// answer returns a check's result, or false to leave it out.
@@ -137,15 +140,23 @@ func (f *fakeFgaServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/authorization-models/"):
 		f.mu.Lock()
 		f.modelReads = append(f.modelReads, request)
-		gate, status, responseBody := f.modelGate, f.modelStatus, f.modelBody
+		gate, status, responseBody, bodyCut := f.modelGate, f.modelStatus, f.modelBody, f.modelBodyCut
 		f.mu.Unlock()
 		if gate != nil {
 			<-gate
+		}
+		if bodyCut {
+			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)+100))
 		}
 		if status != 0 {
 			w.WriteHeader(status)
 		}
 		_, _ = w.Write([]byte(responseBody))
+		if bodyCut {
+			// Sends the status and part of the body, then drops the connection.
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
 
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batch-check"):
 		f.mu.Lock()

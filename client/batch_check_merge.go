@@ -164,13 +164,42 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	// the credentials' context, so it isn't marked.
 	ctx, tokenFailure := tokenfailure.WithMarker(ctx)
 	var response fgaSdk.ReadAuthorizationModelResponse
-	if _, err := client.GetAPIExecutor().ExecuteWithDecode(ctx, request, &response); err != nil {
+	executorResponse, err := client.GetAPIExecutor().ExecuteWithDecode(ctx, request, &response)
+	if err != nil {
 		if tokenFailure.Marked() {
 			return nil, tokenRequestError{err: err}
 		}
-		return nil, err
+		return nil, withResponseStatus(executorResponse, err)
 	}
 	return newModelAliases(response.AuthorizationModel)
+}
+
+// statusError is a failed model read that got an HTTP error status without an API error,
+// because the response body couldn't be read. It keeps the status, so a 401 or 403 still
+// fails the call, and a fallback still reports the status.
+type statusError struct {
+	status int
+	err    error
+}
+
+func (e statusError) Error() string {
+	return e.err.Error()
+}
+
+func (e statusError) Unwrap() error {
+	return e.err
+}
+
+func (e statusError) ResponseStatusCode() int {
+	return e.status
+}
+
+// withResponseStatus adds the response's error status to err, unless err already has one.
+func withResponseStatus(response *fgaSdk.APIExecutorResponse, err error) error {
+	if response == nil || response.StatusCode < _nethttp.StatusMultipleChoices || responseStatusCode(err) != 0 {
+		return err
+	}
+	return statusError{status: response.StatusCode, err: err}
 }
 
 // tokenRequestError is a model read that failed because the SDK couldn't get an access
@@ -195,6 +224,10 @@ func readError(err error) error {
 	if errors.As(err, &tokenErr) {
 		return tokenErr.err
 	}
+	var statusErr statusError
+	if errors.As(err, &statusErr) {
+		return statusErr.err
+	}
 	return err
 }
 
@@ -217,12 +250,15 @@ func modelReadFailsCall(err error) bool {
 	var tokenRequestErr tokenRequestError
 	var tokenErr *oauth2.TokenError
 	var authErr fgaSdk.FgaApiAuthenticationError
+	var statusErr statusError
 	var notFoundErr fgaSdk.FgaApiNotFoundError
 	var validationErr fgaSdk.FgaApiValidationError
 
 	switch {
 	case errors.As(err, &tokenRequestErr), errors.As(err, &tokenErr), errors.As(err, &authErr):
 		return true
+	case errors.As(err, &statusErr):
+		return statusErr.status == _nethttp.StatusUnauthorized || statusErr.status == _nethttp.StatusForbidden
 	case errors.As(err, &notFoundErr):
 		return notFoundErr.ResponseCode() == fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND
 	case errors.As(err, &validationErr):

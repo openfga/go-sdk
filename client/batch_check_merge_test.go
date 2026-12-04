@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -667,6 +668,52 @@ func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testi
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT))
 			assert.Len(t, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP), 2)
+		})
+	}
+}
+
+// The executor returns a raw I/O error when a response's body can't be read, before it
+// turns the status into an API error. A 401 or 403 must still fail the call.
+func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
+	testCases := []struct {
+		status    int
+		failsCall bool
+	}{
+		{status: http.StatusUnauthorized, failsCall: true},
+		{status: http.StatusForbidden, failsCall: true},
+		{status: http.StatusServiceUnavailable},
+	}
+	for _, tc := range testCases {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = tc.status
+			server.modelBody = `{"code":"error"`
+			server.modelBodyCut = true
+			client := newMergeTestClient(t, server.server.URL)
+			logs := recordLogs(t)
+			meter := recordMetrics(t, client)
+
+			_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+
+			assert.Equal(t, 1, server.modelReadCount())
+			fallbacks := meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK)
+			if tc.failsCall {
+				// The same error as with the option off, and nothing sent.
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.False(t, errors.As(err, &statusError{}), "the call returns the read's own error")
+				assert.Equal(t, 0, server.batchRequestCount())
+				assert.Empty(t, logs.warnings())
+				assert.Empty(t, fallbacks)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, unmergedSent, server.sentChecks(t))
+			warnings := logs.warnings()
+			require.Len(t, warnings, 1)
+			assert.Equal(t, strconv.Itoa(tc.status), warnings[0]["status"])
+			assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
+				telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(tc.status),
+			})}}, fallbacks)
 		})
 	}
 }
