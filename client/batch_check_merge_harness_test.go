@@ -305,12 +305,14 @@ func mergedBatchCheckContext(ctx context.Context, client *OpenFgaClient, checks 
 	return client.BatchCheck(ctx).Body(ClientBatchCheckRequest{Checks: checks}).Options(options).Execute()
 }
 
-// allowedByID returns whether each check is allowed, by correlation ID. A missing allowed
-// is false.
-func allowedByID(response *fgaSdk.BatchCheckResponse) map[string]bool {
+// allowedByID returns whether each check is allowed, by correlation ID. Every result must
+// have an explicit allowed, so an empty result can't pass for a denial.
+func allowedByID(t *testing.T, response *fgaSdk.BatchCheckResponse) map[string]bool {
+	t.Helper()
 	allowed := map[string]bool{}
 	for id, result := range response.GetResult() {
-		allowed[id] = result.GetAllowed()
+		require.NotNil(t, result.Allowed, "result for %s has no allowed", id)
+		allowed[id] = *result.Allowed
 	}
 	return allowed
 }
