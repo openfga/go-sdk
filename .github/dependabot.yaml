@@ -6,6 +6,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -15,6 +17,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -24,6 +28,8 @@ updates:
     directory: /example/api_executor
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -33,6 +39,8 @@ updates:
     directory: /example/example1
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -42,6 +50,8 @@ updates:
     directory: /example/opentelemetry
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -51,6 +61,8 @@ updates:
     directory: /example/streamed_list_objects
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
@@ -60,6 +72,8 @@ updates:
     directory: /tests/integration
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     groups:
       dependencies:
         patterns:
