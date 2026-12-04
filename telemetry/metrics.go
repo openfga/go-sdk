@@ -165,7 +165,8 @@ func (m *Metrics) BatchCheckChecksSent(ctx context.Context, value int64, attrs m
 	return m.addToCounter(ctx, BatchCheckChecksSent, value, attrs)
 }
 
-// BatchCheckMergeFallback counts BatchCheck calls with MergeEquivalentChecks on that sent their checks unmerged.
+// BatchCheckMergeFallback counts BatchCheck calls with MergeEquivalentChecks on that fell back to sending their checks
+// unmerged.
 func (m *Metrics) BatchCheckMergeFallback(ctx context.Context, value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
 	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK == nil {
 		return nil, nil
