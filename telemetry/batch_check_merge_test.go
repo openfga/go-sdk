@@ -75,7 +75,7 @@ func TestBatchCheckMergeCounters(t *testing.T) {
 		{
 			counter:     BatchCheckChecksSent,
 			name:        "fga-client.batch_check.checks_sent",
-			description: "The total number of checks sent by BatchCheck with MergeEquivalentChecks on.",
+			description: "The total number of checks sent by BatchCheck with MergeEquivalentChecks on, counted when the FGA API answers each request, with results or an error. A request that gets no answer, like one that fails with a network error, isn't counted.",
 		},
 		{
 			counter:     BatchCheckMergeFallback,

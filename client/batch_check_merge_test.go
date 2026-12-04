@@ -1161,6 +1161,68 @@ func TestBatchCheckMerge_AMissingAnswerIsAnErrorAndUnknownAnswersAreIgnored(t *t
 	assert.True(t, isAllowed(results["d"]))
 }
 
+// failBatchChecksFor fails, before sending it, every BatchCheck request that holds a check
+// with one of the correlation IDs.
+func failBatchChecksFor(t *testing.T, ids ...string) mergeClientOption {
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	return withTransport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, "/batch-check") {
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				return nil, err
+			}
+			_ = request.Body.Close()
+			for _, id := range ids {
+				if strings.Contains(string(body), `"correlation_id":"`+id+`"`) {
+					return nil, errors.New("connection refused")
+				}
+			}
+			sent := request.Clone(request.Context())
+			sent.Body = io.NopCloser(strings.NewReader(string(body)))
+			request = sent
+		}
+		return transport.RoundTrip(request)
+	}))
+}
+
+// checks_sent counts the checks of each request the FGA API answered, with results or an
+// error, like the JS SDK. A request that never reached it isn't counted.
+func TestBatchCheckMerge_CountsTheChecksTheFGAAPIAnswered(t *testing.T) {
+	testCases := []struct {
+		name        string
+		failForIds  []string
+		batchStatus int
+		sent        []counterAdd
+	}{
+		{name: "every request answered", sent: []counterAdd{{value: 2, attrs: mergeTestAttributes}}},
+		{name: "an HTTP error from the API counts", batchStatus: http.StatusBadRequest, sent: []counterAdd{{value: 2, attrs: mergeTestAttributes}}},
+		{name: "a request that failed in transit doesn't count", failForIds: []string{"d"}, sent: []counterAdd{{value: 1, attrs: mergeTestAttributes}}},
+		{name: "nothing counts when no request got an answer", failForIds: []string{"merged-1", "d"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			if tc.batchStatus != 0 {
+				server.batchStatus = func(int) int { return tc.batchStatus }
+			}
+			client := newMergeTestClient(t, server.server.URL, failBatchChecksFor(t, tc.failForIds...))
+			meter := recordMetrics(t, client)
+
+			// One request for merged-1 (a, b and c) and one for d.
+			_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{MaxBatchSize: fgaSdk.ToPtr(int32(1))})
+
+			if tc.failForIds == nil && tc.batchStatus == 0 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			assert.Equal(t, []counterAdd{{value: 4, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
+			assert.Equal(t, tc.sent, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT))
+		})
+	}
+}
+
 func TestBatchCheckMerge_AFailedRequestFailsTheCallAndChecksAreStillCounted(t *testing.T) {
 	server := newFakeFgaServer(t)
 	server.batchStatus = func(int) int { return http.StatusBadRequest }

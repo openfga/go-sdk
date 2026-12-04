@@ -49,12 +49,16 @@ func (client *OpenFgaClient) mergedBatchCheck(ctx _context.Context, storeId stri
 		return nil, err
 	}
 
-	groups, err := client.groupEquivalentChecks(ctx, storeId, authorizationModelId, checks, options.Headers)
+	key := modelCacheKey{storeId: storeId, authorizationModelId: authorizationModelId}
+	metrics := client.newMergeMetrics(key)
+	groups, err := client.groupEquivalentChecks(ctx, key, checks, options.Headers, metrics)
 	if err != nil {
 		return nil, err
 	}
 
-	results, _, err := client.sendBatchChecks(ctx, storeId, &authorizationModelId, checksToSend(checks, groups), options)
+	results, answered, err := client.sendBatchChecks(ctx, storeId, &authorizationModelId, checksToSend(checks, groups), options)
+	// Only the checks the FGA API answered count as sent, also when another request failed.
+	metrics.checksSent(ctx, answered)
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +101,7 @@ func validateCorrelationIds(checks []ClientBatchCheckItem) error {
 // groupEquivalentChecks groups the checks using the model's aliases, or puts each check in a
 // group of its own if the model can't be read or the checks can't be grouped. It returns an
 // error if the model read fails in a way that fails the call, or if ctx ends first.
-func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, storeId string, authorizationModelId string, checks []ClientBatchCheckItem, headers map[string]string) ([]equivalentchecks.Group, error) {
-	key := modelCacheKey{storeId: storeId, authorizationModelId: authorizationModelId}
-	metrics := client.newMergeMetrics(key)
+func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key modelCacheKey, checks []ClientBatchCheckItem, headers map[string]string, metrics mergeMetrics) ([]equivalentchecks.Group, error) {
 
 	// Calls that overlap share one read, sent with the headers of the call that started it.
 	// The read can outlive this call, so it gets its own copy of the headers.
@@ -118,7 +120,7 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, storeId
 		groups, err = resolveChecks(aliases, checks)
 		if err != nil {
 			slog.WarnContext(ctx, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.",
-				"store_id", storeId, "authorization_model_id", authorizationModelId, "error", err)
+				"store_id", key.storeId, "authorization_model_id", key.authorizationModelId, "error", err)
 			groups = unmergedGroups(checks)
 			metrics.fallback(ctx, 0)
 		}
@@ -129,8 +131,8 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, storeId
 		metrics.fallback(ctx, responseStatusCode(err))
 	}
 
-	// Every chunk is sent even if another one fails, so count them before sending.
-	metrics.checks(ctx, len(checks), len(groups))
+	// Counted before sending. The checks sent are counted once the FGA API answers them.
+	metrics.checksRequested(ctx, len(checks))
 	return groups, nil
 }
 
@@ -450,10 +452,18 @@ func (m mergeMetrics) fallback(ctx _context.Context, status int) {
 	_, _ = m.metrics.BatchCheckMergeFallback(ctx, 1, attrs)
 }
 
-func (m mergeMetrics) checks(ctx _context.Context, requested int, sent int) {
+func (m mergeMetrics) checksRequested(ctx _context.Context, requested int) {
 	if m.metrics == nil {
 		return
 	}
 	_, _ = m.metrics.BatchCheckChecksRequested(ctx, int64(requested), m.attributes())
-	_, _ = m.metrics.BatchCheckChecksSent(ctx, int64(sent), m.attributes())
+}
+
+// checksSent records the checks in requests the FGA API answered, with results or an error.
+// A call none of whose requests got an answer records nothing.
+func (m mergeMetrics) checksSent(ctx _context.Context, answered int) {
+	if m.metrics == nil || answered == 0 {
+		return
+	}
+	_, _ = m.metrics.BatchCheckChecksSent(ctx, int64(answered), m.attributes())
 }
