@@ -127,6 +127,11 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 	case modelReadFailsCall(err):
 		return nil, readError(err)
 	default:
+		if errors.Is(err, errReadCancelled) {
+			// Nobody was waiting when the read failed, so it didn't warn.
+			slog.WarnContext(ctx, "merge_equivalent_checks: the authorization model read this call waited for was cancelled. Sending checks unmerged.",
+				"store_id", key.storeId, "authorization_model_id", key.authorizationModelId)
+		}
 		groups = unmergedGroups(checks)
 		metrics.fallback(ctx, responseStatusCode(err))
 	}

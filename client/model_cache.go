@@ -3,6 +3,7 @@ package client
 import (
 	"container/list"
 	_context "context"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -21,9 +22,11 @@ type modelCacheKey struct {
 // Only successful reads are kept, and the least recently used model is dropped first.
 //
 // Calls for the same model share one read. Each call stops waiting when its own context
-// ends. Once no call is waiting, the read's context is cancelled and its result is dropped.
-// That stops a read that watches its context. One that doesn't, like a token request made
-// with the credentials' context, runs until it returns.
+// ends. Once no call is waiting, the read's context is cancelled, which stops a read that
+// watches its context. One that doesn't, like a token request made with the credentials'
+// context, runs until it returns. Either way, a read stays registered until it returns, so
+// there's at most one read per model: a call that comes in meanwhile waits for it, with its
+// own context, instead of starting another.
 type modelCache[V any] struct {
 	mu       sync.Mutex
 	capacity int
@@ -46,6 +49,11 @@ type modelRead[V any] struct {
 	cancel  _context.CancelFunc
 }
 
+// errReadCancelled is what a read cancelled because no call was waiting for it gives the
+// calls that started waiting for it after that. They didn't cancel it, so they don't get a
+// context error.
+var errReadCancelled = errors.New("the model read was cancelled while no call was waiting for it")
+
 // modelReader reads a model and returns what the cache keeps for it.
 type modelReader[V any] func(ctx _context.Context) (V, error)
 
@@ -60,8 +68,9 @@ func newModelCache[V any](capacity int) *modelCache[V] {
 
 // lookup returns the cached value for key, or reads it with read. hit is true only if the
 // value was already cached: a call that waits for a read in flight is a miss. Every call
-// still waiting when a read ends gets its result, including its error. A call whose context
-// ends first gets the context's error.
+// still waiting when a read ends gets its result, including its error, or errReadCancelled if
+// the read failed after being cancelled. A call whose context ends first gets the context's
+// error.
 //
 // A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
 func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read modelReader[V]) (value V, hit bool, err error) {
@@ -90,7 +99,7 @@ func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read mod
 	case <-pending.done:
 		return pending.value, false, pending.err
 	case <-ctx.Done():
-		c.leave(key, pending)
+		c.leave(pending)
 		return value, false, ctx.Err()
 	}
 }
@@ -123,12 +132,13 @@ func (c *modelCache[V]) run(ctx _context.Context, key modelCacheKey, pending *mo
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A read that every caller left is no longer registered. Its result is dropped.
-	if c.reads[key] == pending {
-		delete(c.reads, key)
-		if err == nil {
-			c.storeLocked(key, value)
-		}
+	delete(c.reads, key)
+	switch {
+	case err == nil:
+		c.storeLocked(key, value)
+	case ctx.Err() != nil:
+		// Every call that was waiting had left. Any call waiting now came in after that.
+		err = errReadCancelled
 	}
 	pending.value, pending.err = value, err
 	close(pending.done)
@@ -145,19 +155,19 @@ func safeRead[V any](ctx _context.Context, read modelReader[V]) (value V, err er
 	return read(ctx)
 }
 
-// leave stops waiting for a read, and cancels it if no one else is waiting.
-func (c *modelCache[V]) leave(key modelCacheKey, pending *modelRead[V]) {
+// leave stops waiting for a read, and cancels its context if no one else is waiting. The
+// read stays registered until it returns.
+func (c *modelCache[V]) leave(pending *modelRead[V]) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	pending.waiters--
-	if pending.waiters == 0 && c.reads[key] == pending {
-		delete(c.reads, key)
+	if pending.waiters == 0 {
 		pending.cancel()
 	}
 }
 
 // storeLocked adds a model that isn't cached yet. A read starts only when the model isn't
-// cached, and only one read per model is registered at a time, so it can't be cached already.
+// cached, and only one read per model runs at a time, so it can't be cached already.
 func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
 	c.entries[key] = c.order.PushFront(&modelCacheEntry[V]{key: key, value: value})
 	for c.order.Len() > c.capacity {
