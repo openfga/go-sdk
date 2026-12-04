@@ -69,7 +69,7 @@ func TestBatchCheckMergeCounters(t *testing.T) {
 		{
 			counter:     BatchCheckChecksRequested,
 			name:        "fga-client.batch_check.checks_requested",
-			description: "The total number of checks passed to BatchCheck with MergeEquivalentChecks on.",
+			description: "The total number of checks passed to BatchCheck with MergeEquivalentChecks on, in calls that go on to send them. A call that fails before sending, for example because the model doesn't exist, isn't counted.",
 		},
 		{
 			counter:     BatchCheckChecksSent,

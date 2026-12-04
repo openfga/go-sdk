@@ -667,6 +667,8 @@ func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testi
 			assert.Equal(t, 0, server.batchRequestCount())
 			assert.Empty(t, logs.warnings())
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			// Nothing is sent, so neither count changes.
+			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT))
 			assert.Len(t, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP), 2)
 		})
