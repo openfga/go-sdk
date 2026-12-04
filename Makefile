@@ -32,8 +32,10 @@ security: ## Run security scans
 
 check: fmt lint test security ## Run all checks: formatting, linting, tests, and security
 
+# Both download to a temporary file first, so a failed download can't leave a partial file
+# behind or be compared as if it were complete.
 update-equivalent-checks-cases: ## Copy the shared equivalent-checks cases from openfga/language (make update-equivalent-checks-cases LANGUAGE_REF=<commit>)
-	curl -fsSL $(EQUIVALENT_CHECKS_CASES_URL) -o $(EQUIVALENT_CHECKS_CASES)
+	curl -fsSL $(EQUIVALENT_CHECKS_CASES_URL) -o $(EQUIVALENT_CHECKS_CASES).tmp && mv $(EQUIVALENT_CHECKS_CASES).tmp $(EQUIVALENT_CHECKS_CASES) || { rm -f $(EQUIVALENT_CHECKS_CASES).tmp; exit 1; }
 
 check-equivalent-checks-cases: ## Check that the equivalent-checks cases match openfga/language at LANGUAGE_REF
-	curl -fsSL $(EQUIVALENT_CHECKS_CASES_URL) | diff -q - $(EQUIVALENT_CHECKS_CASES)
+	tmp=$$(mktemp) && trap 'rm -f "$$tmp"' EXIT && curl -fsSL $(EQUIVALENT_CHECKS_CASES_URL) -o "$$tmp" && diff -q "$$tmp" $(EQUIVALENT_CHECKS_CASES)
