@@ -859,7 +859,7 @@ The option is off by default.
 - Leave `MergeEquivalentChecks` nil or set it to `openfga.ToPtr(false)` to keep it off.
 - Set an authorization model ID and use credentials that can read the model. A missing model or store, a model read that returns 401 or 403, or failure to get an access token fails the call before sending any checks.
 - Reuse the client to avoid extra model reads. Each client caches up to 32 models, evicts the least recently used model when the cache is full, and reads an evicted model again when needed. Concurrent calls for the same uncached model share one read using the headers from the call that started it.
-- If a model read times out or returns an error such as 429 or 5xx, the SDK logs a warning with `log/slog` and sends the checks unmerged. It skips retries for that read and tries again the next time it needs the model.
+- If a model read times out or returns an error such as 429 or 5xx, the SDK logs a warning with `log/slog` and sends the checks unmerged. It skips retries for that read and tries again the next time it needs the model. If the call's context ends while it waits for the model, the call returns the context's error and sends nothing.
 - Give every check a unique correlation ID that matches `^[\w\d-]{1,36}$` (ASCII). With the option on, a missing one fails the call before sending any checks.
 - The response doesn't say how many checks were sent. For that count (`fga-client.batch_check.checks_sent`) and the model cache metrics, see [OpenTelemetry](docs/OpenTelemetry.md).
 
