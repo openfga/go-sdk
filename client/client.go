@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	_nethttp "net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/sourcegraph/conc/pool"
@@ -2416,7 +2417,7 @@ func (client *OpenFgaClient) BatchCheckExecute(request SdkClientBatchCheckReques
 		return nil, err
 	}
 
-	results, err := client.sendBatchChecks(ctx, *storeId, authorizationModelId, body.Checks, options)
+	results, _, err := client.sendBatchChecks(ctx, *storeId, authorizationModelId, body.Checks, options)
 	if err != nil {
 		return nil, err
 	}
@@ -2428,8 +2429,12 @@ func (client *OpenFgaClient) BatchCheckExecute(request SdkClientBatchCheckReques
  * sendBatchChecks sends the checks to the store in chunks of options.MaxBatchSize, with at most
  * options.MaxParallelRequests requests in flight. It returns the results of every chunk, keyed by
  * correlation ID, or the errors of every request that failed, joined.
+ *
+ * It also returns how many of the checks were in requests the FGA API answered, with results or
+ * an HTTP error, also when it returns an error. A request that got no response, because of a
+ * network error, a failed token request or a cancelled context, doesn't count.
  */
-func (client *OpenFgaClient) sendBatchChecks(ctx _context.Context, storeId string, authorizationModelId *string, checks []ClientBatchCheckItem, options *BatchCheckOptions) (map[string]fgaSdk.BatchCheckSingleResult, error) {
+func (client *OpenFgaClient) sendBatchChecks(ctx _context.Context, storeId string, authorizationModelId *string, checks []ClientBatchCheckItem, options *BatchCheckOptions) (map[string]fgaSdk.BatchCheckSingleResult, int, error) {
 	maxParallelRequests := DEFAULT_MAX_METHOD_PARALLEL_REQS
 	if options.MaxParallelRequests != nil {
 		maxParallelRequests = *options.MaxParallelRequests
@@ -2443,19 +2448,24 @@ func (client *OpenFgaClient) sendBatchChecks(ctx _context.Context, storeId strin
 	chunks := chunkClientBatchCheckItems(checks, int(maxBatchSize))
 
 	p := pool.NewWithResults[*fgaSdk.BatchCheckResponse]().WithContext(ctx).WithMaxGoroutines(int(maxParallelRequests))
+	var answered atomic.Int64
 
 	for _, chunk := range chunks {
 		chunkCopy := chunk
 
 		p.Go(func(ctx _context.Context) (*fgaSdk.BatchCheckResponse, error) {
 			batchCheckRequest := createBatchCheckRequest(chunkCopy, authorizationModelId, options.Consistency)
-			return client.singleBatchCheck(ctx, storeId, batchCheckRequest, options)
+			response, gotResponse, err := client.singleBatchCheck(ctx, storeId, batchCheckRequest, options)
+			if gotResponse {
+				answered.Add(int64(len(chunkCopy)))
+			}
+			return response, err
 		})
 	}
 
 	responses, err := p.Wait()
 	if err != nil {
-		return nil, err
+		return nil, int(answered.Load()), err
 	}
 
 	combinedResult := make(map[string]fgaSdk.BatchCheckSingleResult)
@@ -2466,7 +2476,7 @@ func (client *OpenFgaClient) sendBatchChecks(ctx _context.Context, storeId strin
 		}
 	}
 
-	return combinedResult, nil
+	return combinedResult, int(answered.Load()), nil
 }
 
 func newBatchCheckResponse(results map[string]fgaSdk.BatchCheckSingleResult) *fgaSdk.BatchCheckResponse {
@@ -2482,18 +2492,19 @@ func newBatchCheckResponse(results map[string]fgaSdk.BatchCheckSingleResult) *fg
  * @param body fgaSdk.BatchCheckRequest - the request body
  * @param options *BatchCheckOptions - options for the request
  * @return *fgaSdk.BatchCheckResponse
+ * @return bool - whether the API answered the request, with results or an HTTP error
  */
-func (client *OpenFgaClient) singleBatchCheck(ctx _context.Context, storeId string, body fgaSdk.BatchCheckRequest, options *BatchCheckOptions) (*fgaSdk.BatchCheckResponse, error) {
+func (client *OpenFgaClient) singleBatchCheck(ctx _context.Context, storeId string, body fgaSdk.BatchCheckRequest, options *BatchCheckOptions) (*fgaSdk.BatchCheckResponse, bool, error) {
 	req := client.OpenFgaApi.
 		BatchCheck(ctx, storeId).
 		Body(body).
 		Options(options.RequestOptions)
-	response, _, err := req.Execute()
+	response, httpResponse, err := req.Execute()
 	if err != nil {
-		return nil, err
+		return nil, httpResponse != nil, err
 	}
 
-	return &response, nil
+	return &response, true, nil
 }
 
 /*
