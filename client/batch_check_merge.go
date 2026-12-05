@@ -178,10 +178,15 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 		if tokenFailure.Marked() {
 			return nil, readFailure{err: err, tokenFailed: true}
 		}
-		if failedByCancel(ctx, err) {
-			// The cancellation cut the response short, so its status isn't the read's answer.
-			return nil, err
+		if failedByCancel(ctx, err) && isAuthFailure(executorResponse) {
+			// The cancellation cut the body short, but the status already says these
+			// credentials can't read the model. The calls waiting for the read now didn't
+			// cancel it, so they get the auth error the status gives, not a context error.
+			return nil, fgaSdk.NewFgaApiAuthenticationError(request.OperationName, nil, executorResponse.HTTPResponse, executorResponse.Body, key.storeId)
 		}
+		// A response the cancellation cut short with another error status keeps its status,
+		// like one whose body can't be read. Without one, the read failed because it was
+		// cancelled.
 		return nil, withResponseStatus(executorResponse, err)
 	}
 	return newModelAliases(response.AuthorizationModel)
@@ -216,6 +221,11 @@ func withResponseStatus(response *fgaSdk.APIExecutorResponse, err error) error {
 		return err
 	}
 	return readFailure{err: err, status: response.StatusCode}
+}
+
+// isAuthFailure reports whether a model read got a 401 or 403 response.
+func isAuthFailure(response *fgaSdk.APIExecutorResponse) bool {
+	return response != nil && (response.StatusCode == _nethttp.StatusUnauthorized || response.StatusCode == _nethttp.StatusForbidden)
 }
 
 // readError returns the error a call fails with: the read's own error.

@@ -1221,7 +1221,8 @@ func joinAReadItsCallerLeft(t *testing.T, server *fakeFgaServer, cutByCancel boo
 
 // A read can return after every call waiting for it left, and a call can start waiting for
 // it before it does. That call gets the read's own answer, so a 401 or 403 still fails it
-// before anything is sent. Only a read the cancellation cut short gives errReadCancelled.
+// before anything is sent, even if the cancellation cut the body short. A read the
+// cancellation cut short gives errReadCancelled unless it got an error status.
 func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *testing.T) {
 	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1238,40 +1239,59 @@ func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *t
 		})
 	}
 
-	t.Run("500", func(t *testing.T) {
-		server := newFakeFgaServer(t)
-		server.modelStatus = http.StatusInternalServerError
-		server.modelBody = `{"code":"internal_error","message":"boom"}`
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(strconv.Itoa(status)+" cut short by the cancellation", func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = status
+			server.modelBody = `{"code":"unauthenticated","message":"no"}`
 
-		logs, meter, err := joinAReadItsCallerLeft(t, server, false)
+			logs, meter, err := joinAReadItsCallerLeft(t, server, true)
 
-		require.NoError(t, err)
-		assert.Equal(t, unmergedSent, server.sentChecks(t))
-		warnings := logs.warnings()
-		require.Len(t, warnings, 1)
-		assert.Contains(t, warnings[0]["msg"], "couldn't read the authorization model")
-		assert.Equal(t, "500", warnings[0]["status"])
-		assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
-			telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "500",
-		})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
-	})
+			// The status came before the cancellation, and fails the call with the same kind
+			// of error as a whole response, not with a context error.
+			require.IsType(t, fgaSdk.FgaApiAuthenticationError{}, err)
+			assert.Equal(t, status, err.(fgaSdk.FgaApiAuthenticationError).ResponseStatusCode())
+			assert.NotErrorIs(t, err, context.Canceled)
+			assert.Equal(t, 0, server.batchRequestCount())
+			assert.Empty(t, logs.warnings())
+			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+		})
+	}
 
-	t.Run("401 cut short by the cancellation", func(t *testing.T) {
-		server := newFakeFgaServer(t)
-		server.modelStatus = http.StatusUnauthorized
-		server.modelBody = `{"code":"unauthenticated","message":"no"}`
+	fallbackCases := []struct {
+		name        string
+		status      int
+		cutByCancel bool
+		warning     string
+		wantStatus  string // in the warning and the metric; empty for none
+	}{
+		{name: "500", status: http.StatusInternalServerError, warning: "couldn't read the authorization model", wantStatus: "500"},
+		{name: "500 cut short by the cancellation", status: http.StatusInternalServerError, cutByCancel: true, warning: "couldn't read the authorization model", wantStatus: "500"},
+		{name: "200 cut short by the cancellation", cutByCancel: true, warning: "was cancelled"},
+	}
+	for _, tc := range fallbackCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			if tc.status != 0 {
+				server.modelStatus = tc.status
+				server.modelBody = `{"code":"internal_error","message":"boom"}`
+			}
 
-		logs, meter, err := joinAReadItsCallerLeft(t, server, true)
+			logs, meter, err := joinAReadItsCallerLeft(t, server, tc.cutByCancel)
 
-		// The read didn't get its answer, so the call falls back, as it does when the
-		// cancellation comes before the response.
-		require.NoError(t, err)
-		assert.Equal(t, unmergedSent, server.sentChecks(t))
-		warnings := logs.warnings()
-		require.Len(t, warnings, 1)
-		assert.Contains(t, warnings[0]["msg"], "was cancelled")
-		assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
-	})
+			require.NoError(t, err)
+			assert.Equal(t, unmergedSent, server.sentChecks(t))
+			warnings := logs.warnings()
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0]["msg"], tc.warning)
+			assert.Equal(t, tc.wantStatus, warnings[0]["status"])
+			attrs := mergeTestAttributes
+			if tc.wantStatus != "" {
+				attrs = withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: tc.wantStatus})
+			}
+			assert.Equal(t, []counterAdd{{value: 1, attrs: attrs}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+		})
+	}
 }
 
 // A token failure that comes after every call waiting for the read left still fails a call
