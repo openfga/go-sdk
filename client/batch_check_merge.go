@@ -145,8 +145,10 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 // so it warns here, once per failed read, when the checks will be sent unmerged.
 func (client *OpenFgaClient) loadModelAliases(ctx _context.Context, key modelCacheKey, headers map[string]string) (*equivalentchecks.Aliases, error) {
 	aliases, err := client.readModelAliases(ctx, key, headers)
-	// ctx only ends once no call waits for this read, so no one gets the error.
-	if err != nil && ctx.Err() == nil && !modelReadFailsCall(err) {
+	// A read that failed because it was cancelled doesn't warn: the calls that came in since
+	// get errReadCancelled, and warn themselves. One that failed on its own warns even if
+	// every call left, since the calls that came in since get its error.
+	if err != nil && !failedByCancel(ctx, err) && !modelReadFailsCall(err) {
 		attrs := []any{"store_id", key.storeId, "authorization_model_id", key.authorizationModelId}
 		if status := responseStatusCode(err); status != 0 {
 			attrs = append(attrs, "status", status)
@@ -175,6 +177,10 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	if err != nil {
 		if tokenFailure.Marked() {
 			return nil, readFailure{err: err, tokenFailed: true}
+		}
+		if failedByCancel(ctx, err) {
+			// The cancellation cut the response short, so its status isn't the read's answer.
+			return nil, err
 		}
 		return nil, withResponseStatus(executorResponse, err)
 	}
