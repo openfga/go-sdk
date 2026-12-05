@@ -699,10 +699,199 @@ func TestAPIExecutor_GetRetryParams(t *testing.T) {
 			}}, tc.configRetryParams)
 
 			executor := NewAPIExecutor(client).(*apiExecutor)
-			retryParams := executor.getRetryParams()
+			retryParams := executor.getRetryParams(APIExecutorRequest{})
 
 			assert.Equal(t, tc.expectedMaxRetry, retryParams.MaxRetry)
 			assert.Equal(t, tc.expectedMinWaitInMs, retryParams.MinWaitInMs)
+		})
+	}
+}
+
+func TestAPIExecutor_GetRetryParams_RequestOverride(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name          string
+		clientRetry   *RetryParams
+		requestRetry  *RetryParams
+		expectedRetry RetryParams
+	}{
+		{
+			name:          "request_overrides_client",
+			clientRetry:   &RetryParams{MaxRetry: 3, MinWaitInMs: 100},
+			requestRetry:  &RetryParams{MaxRetry: 0, MinWaitInMs: 50},
+			expectedRetry: RetryParams{MaxRetry: 0, MinWaitInMs: 50},
+		},
+		{
+			name:          "nil_request_uses_client",
+			clientRetry:   &RetryParams{MaxRetry: 3, MinWaitInMs: 100},
+			requestRetry:  nil,
+			expectedRetry: RetryParams{MaxRetry: 3, MinWaitInMs: 100},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestClient(t, &testRoundTripper{fn: func(r *http.Request) (*http.Response, error) {
+				return makeResp(200, `{}`, nil), nil
+			}}, tc.clientRetry)
+			executor := NewAPIExecutor(client).(*apiExecutor)
+
+			request := NewAPIExecutorRequestBuilder("Check", http.MethodPost, "/check").
+				WithRetryParams(tc.requestRetry).
+				Build()
+
+			assert.Equal(t, tc.expectedRetry, executor.getRetryParams(request))
+		})
+	}
+}
+
+func TestAPIExecutorRequestBuilder_WithRetryParams(t *testing.T) {
+	t.Parallel()
+
+	t.Run("copies_the_params", func(t *testing.T) {
+		t.Parallel()
+
+		params := &RetryParams{MaxRetry: 0, MinWaitInMs: 10}
+		request := NewAPIExecutorRequestBuilder("Check", http.MethodPost, "/check").
+			WithRetryParams(params).
+			Build()
+		params.MaxRetry = 5
+
+		require.NotNil(t, request.RetryParams)
+		assert.Equal(t, RetryParams{MaxRetry: 0, MinWaitInMs: 10}, *request.RetryParams)
+	})
+
+	t.Run("nil_clears_the_override", func(t *testing.T) {
+		t.Parallel()
+
+		request := NewAPIExecutorRequestBuilder("Check", http.MethodPost, "/check").
+			WithRetryParams(&RetryParams{MaxRetry: 1, MinWaitInMs: 10}).
+			WithRetryParams(nil).
+			Build()
+
+		assert.Nil(t, request.RetryParams)
+	})
+}
+
+func TestAPIExecutor_Execute_RequestRetryParams(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name             string
+		clientRetry      *RetryParams
+		requestRetry     *RetryParams
+		status           int
+		expectedAttempts int32
+	}{
+		{
+			name:             "max_retry_0_sends_once_on_429",
+			clientRetry:      &RetryParams{MaxRetry: 3, MinWaitInMs: 1},
+			requestRetry:     &RetryParams{MaxRetry: 0, MinWaitInMs: 1},
+			status:           http.StatusTooManyRequests,
+			expectedAttempts: 1,
+		},
+		{
+			name:             "max_retry_0_sends_once_on_500",
+			clientRetry:      &RetryParams{MaxRetry: 3, MinWaitInMs: 1},
+			requestRetry:     &RetryParams{MaxRetry: 0, MinWaitInMs: 1},
+			status:           http.StatusInternalServerError,
+			expectedAttempts: 1,
+		},
+		{
+			name:             "request_can_retry_more_than_client",
+			clientRetry:      &RetryParams{MaxRetry: 0, MinWaitInMs: 1},
+			requestRetry:     &RetryParams{MaxRetry: 2, MinWaitInMs: 1},
+			status:           http.StatusInternalServerError,
+			expectedAttempts: 3,
+		},
+		{
+			name:             "no_override_uses_client",
+			clientRetry:      &RetryParams{MaxRetry: 2, MinWaitInMs: 1},
+			requestRetry:     nil,
+			status:           http.StatusTooManyRequests,
+			expectedAttempts: 3,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attempts atomic.Int32
+			client := newTestClient(t, &testRoundTripper{fn: func(r *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return makeResp(tc.status, `{"code":"error","message":"error"}`, map[string]string{"Content-Type": "application/json"}), nil
+			}}, tc.clientRetry)
+
+			request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+				WithPathParameter("store_id", "01H0H015178Y2V4CX10C2KGHF4").
+				WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+				WithRetryParams(tc.requestRetry).
+				Build()
+
+			_, err := NewAPIExecutor(client).Execute(context.Background(), request)
+
+			require.Error(t, err)
+			assert.Equal(t, tc.expectedAttempts, attempts.Load())
+		})
+	}
+}
+
+func TestAPIExecutor_ExecuteStreaming_RequestRetryParams(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	client := newTestClient(t, &testRoundTripper{fn: func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return nil, errors.New("connection refused")
+	}}, &RetryParams{MaxRetry: 3, MinWaitInMs: 1})
+
+	request := NewAPIExecutorRequestBuilder("StreamedListObjects", http.MethodPost, "/stores/{store_id}/streamed-list-objects").
+		WithPathParameter("store_id", "123").
+		WithRetryParams(&RetryParams{MaxRetry: 0, MinWaitInMs: 1}).
+		Build()
+
+	channel, err := NewAPIExecutor(client).ExecuteStreaming(context.Background(), request, 10)
+
+	require.Error(t, err)
+	assert.Nil(t, channel)
+	assert.Equal(t, int32(1), attempts.Load())
+}
+
+func TestAPIExecutor_Execute_InvalidRequestRetryParams(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		params RetryParams
+	}{
+		{name: "min_wait_0", params: RetryParams{MaxRetry: 0, MinWaitInMs: 0}},
+		{name: "negative_max_retry", params: RetryParams{MaxRetry: -1, MinWaitInMs: 1}},
+		{name: "max_retry_too_high", params: RetryParams{MaxRetry: 100, MinWaitInMs: 1}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attempts atomic.Int32
+			client := newTestClient(t, &testRoundTripper{fn: func(r *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return makeResp(200, `{}`, nil), nil
+			}}, nil)
+
+			request := NewAPIExecutorRequestBuilder("Check", http.MethodPost, "/check").
+				WithRetryParams(&tc.params).
+				Build()
+
+			_, err := NewAPIExecutor(client).Execute(context.Background(), request)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid retryParams")
+			assert.Equal(t, int32(0), attempts.Load())
 		})
 	}
 }

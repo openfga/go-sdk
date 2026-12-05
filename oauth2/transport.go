@@ -7,6 +7,8 @@ package oauth2
 import (
 	"errors"
 	"net/http"
+
+	"github.com/openfga/go-sdk/internal/tokenfailure"
 )
 
 // Transport is an http.RoundTripper that makes OAuth 2.0 HTTP requests,
@@ -42,7 +44,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	token, err := t.Source.Token()
 	if err != nil {
-		return nil, err
+		// http.Client replaces this error when its Timeout fires, so the request's context
+		// records the failure too.
+		tokenfailure.Mark(req.Context())
+		return nil, &TokenError{Err: err}
 	}
 
 	req2 := cloneRequest(req) // per RoundTripper contract
@@ -51,6 +56,36 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// req.Body is assumed to be closed by the base RoundTripper.
 	reqBodyClosed = true
 	return t.base().RoundTrip(req2)
+}
+
+// TokenError is returned by Transport when its Source can't return a token,
+// for example because the token request failed. The request itself was not
+// sent. Err is the error from the Source, such as a *RetrieveError, and
+// errors.As and errors.Is see through to it. Error returns Err's message
+// unchanged.
+type TokenError struct {
+	Err error
+}
+
+func (e *TokenError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *TokenError) Unwrap() error {
+	return e.Err
+}
+
+// Timeout reports whether the token request timed out, so (*url.Error).Timeout and
+// os.IsTimeout give the same answer as for the Source's own error.
+func (e *TokenError) Timeout() bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(e.Err, &timeout) && timeout.Timeout()
+}
+
+// Temporary forwards to the Source's error, like Timeout.
+func (e *TokenError) Temporary() bool {
+	var temporary interface{ Temporary() bool }
+	return errors.As(e.Err, &temporary) && temporary.Temporary()
 }
 
 func (t *Transport) base() http.RoundTripper {
