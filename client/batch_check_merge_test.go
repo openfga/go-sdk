@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1137,6 +1138,185 @@ func TestBatchCheckMerge_OneModelReadWhileTheTokenIssuerStalls(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, server.modelReadCount(), "the cancelled read never reached the server")
 	assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
+}
+
+// holdModelReads holds each model read, once its whole response has arrived, until the
+// returned release is called. answered is closed once a response has arrived. If
+// cutByCancel is set, the body then fails once the read's context ends, as it does when the
+// context ends before the body arrives.
+func holdModelReads(t *testing.T, cutByCancel bool) (option mergeClientOption, answered <-chan struct{}, release func()) {
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	arrived := make(chan struct{})
+	gate := make(chan struct{})
+	var arrivedOnce, releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	option = withTransport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		response, err := transport.RoundTrip(request)
+		if err != nil || !strings.Contains(request.URL.Path, "/authorization-models/") {
+			return response, err
+		}
+		body, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		arrivedOnce.Do(func() { close(arrived) })
+		<-gate
+		response.Body = io.NopCloser(bytes.NewReader(body))
+		if cutByCancel {
+			response.Body = cutBody{request.Context()}
+		}
+		return response, nil
+	}))
+	return option, arrived, release
+}
+
+// cutBody is the body of a response whose request's context ended before the body arrived.
+type cutBody struct{ ctx context.Context }
+
+func (b cutBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (cutBody) Close() error { return nil }
+
+// joinAReadItsCallerLeft starts a call, waits for its model read's response, and cancels
+// the call. Then it starts a call that waits for the same read, lets the read return, and
+// returns that call's error, with the warnings and metrics recorded since the cancel.
+func joinAReadItsCallerLeft(t *testing.T, server *fakeFgaServer, cutByCancel bool) (*logRecorder, *recordingMeter, error) {
+	t.Helper()
+	hold, answered, release := holdModelReads(t, cutByCancel)
+	client := newMergeTestClient(t, server.server.URL, hold)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
+		left <- err
+	}()
+	select {
+	case <-answered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the model read got no response")
+	}
+	cancel()
+	require.ErrorIs(t, <-left, context.Canceled)
+
+	logs := recordLogs(t)
+	meter := recordMetrics(t, client)
+	joined := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+		joined <- err
+	}()
+	waitForModelReadWaiters(t, client.modelCache, modelCacheKey{mergeStoreId, mergeModelId}, 1)
+	release()
+	err := <-joined
+	assert.Equal(t, 1, server.modelReadCount())
+	return logs, meter, err
+}
+
+// A read can return after every call waiting for it left, and a call can start waiting for
+// it before it does. That call gets the read's own answer, so a 401 or 403 still fails it
+// before anything is sent. Only a read the cancellation cut short gives errReadCancelled.
+func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *testing.T) {
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = tc.status
+			server.modelBody = tc.body
+
+			logs, meter, err := joinAReadItsCallerLeft(t, server, false)
+
+			tc.check(t, err)
+			assert.Equal(t, 0, server.batchRequestCount())
+			assert.Empty(t, logs.warnings())
+			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+		})
+	}
+
+	t.Run("500", func(t *testing.T) {
+		server := newFakeFgaServer(t)
+		server.modelStatus = http.StatusInternalServerError
+		server.modelBody = `{"code":"internal_error","message":"boom"}`
+
+		logs, meter, err := joinAReadItsCallerLeft(t, server, false)
+
+		require.NoError(t, err)
+		assert.Equal(t, unmergedSent, server.sentChecks(t))
+		warnings := logs.warnings()
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0]["msg"], "couldn't read the authorization model")
+		assert.Equal(t, "500", warnings[0]["status"])
+		assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
+			telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "500",
+		})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+	})
+
+	t.Run("401 cut short by the cancellation", func(t *testing.T) {
+		server := newFakeFgaServer(t)
+		server.modelStatus = http.StatusUnauthorized
+		server.modelBody = `{"code":"unauthenticated","message":"no"}`
+
+		logs, meter, err := joinAReadItsCallerLeft(t, server, true)
+
+		// The read didn't get its answer, so the call falls back, as it does when the
+		// cancellation comes before the response.
+		require.NoError(t, err)
+		assert.Equal(t, unmergedSent, server.sentChecks(t))
+		warnings := logs.warnings()
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0]["msg"], "was cancelled")
+		assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+	})
+}
+
+// A token failure that comes after every call waiting for the read left still fails a call
+// that started waiting for it since, before anything is sent.
+func TestBatchCheckMerge_ATokenFailureAfterTheCallersLeftFailsACallThatJoined(t *testing.T) {
+	answer := make(chan struct{})
+	var answerOnce sync.Once
+	answerIssuer := func() { answerOnce.Do(func() { close(answer) }) }
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-answer
+		issuerStatus(http.StatusInternalServerError)(w)
+	}))
+	t.Cleanup(issuer.Close)
+	t.Cleanup(answerIssuer) // runs first, so the issuer's handler can return
+	server := newFakeFgaServer(t)
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.URL))
+	key := modelCacheKey{mergeStoreId, mergeModelId}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	left := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
+		left <- err
+	}()
+	waitForModelReadWaiters(t, client.modelCache, key, 1)
+	cancel()
+	require.ErrorIs(t, <-left, context.Canceled)
+
+	logs := recordLogs(t)
+	meter := recordMetrics(t, client)
+	joined := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+		joined <- err
+	}()
+	waitForModelReadWaiters(t, client.modelCache, key, 1)
+	answerIssuer()
+
+	var tokenErr *oauth2.TokenError
+	require.ErrorAs(t, <-joined, &tokenErr)
+	assert.Equal(t, 0, server.modelReadCount())
+	assert.Equal(t, 0, server.batchRequestCount())
+	assert.Empty(t, logs.warnings())
+	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 }
 
 func TestBatchCheckMerge_TheTokenRequestKeepsTheClientsRetries(t *testing.T) {

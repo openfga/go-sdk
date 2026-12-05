@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"net/url"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -232,12 +233,24 @@ func (r *stalledRead) returning(value string, err error) modelReader[string] {
 	}
 }
 
+// thenSending is a read that, once released, sends a request with its context, like the
+// model read once it has a token. The request fails if the context has ended.
+func (r *stalledRead) thenSending(value string) modelReader[string] {
+	return func(ctx context.Context) (string, error) {
+		r.stall()
+		if err := ctx.Err(); err != nil {
+			return "", &url.Error{Op: "Get", URL: "https://fga.example/stores/s/authorization-models/m", Err: err}
+		}
+		return value, nil
+	}
+}
+
 func TestModelCache_OneReadPerModelUntilItReturns(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
 	stalled := newStalledRead()
-	read := stalled.returning("", errors.New("issuer down"))
+	read := stalled.thenSending("aliases")
 
 	// Calls that give up don't each leave a read behind: they wait for the one in flight.
 	for range 5 {
@@ -250,8 +263,9 @@ func TestModelCache_OneReadPerModelUntilItReturns(t *testing.T) {
 	<-stalled.started
 	assert.Equal(t, int32(1), stalled.calls.Load())
 
-	// A call that comes in after every caller left waits for that read, and gets
-	// errReadCancelled when it fails, not a context error it didn't cause.
+	// A call that comes in after every caller left waits for that read. The read fails
+	// because it was cancelled, so the call gets errReadCancelled, not a context error it
+	// didn't cause.
 	joined := lookupAsync(context.Background(), cache, testModelKey, read)
 	waitForModelReadWaiters(t, cache, testModelKey, 1)
 	close(stalled.release)
@@ -265,6 +279,31 @@ func TestModelCache_OneReadPerModelUntilItReturns(t *testing.T) {
 	value, _, err := cache.lookup(context.Background(), testModelKey, fresh.read)
 	require.NoError(t, err)
 	assert.Equal(t, "fresh", value)
+}
+
+func TestModelCache_AReadThatFailsOnItsOwnKeepsItsErrorAfterEveryCallerLeft(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize)
+	stalled := newStalledRead()
+	readErr := errors.New("401")
+	read := stalled.returning("", readErr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	leaving := lookupAsync(ctx, cache, testModelKey, read)
+	<-stalled.started
+	cancel()
+	assert.ErrorIs(t, (<-leaving).err, context.Canceled)
+
+	// The cancellation didn't cause the failure, so a call that comes in before the read
+	// returns gets the read's own error.
+	joined := lookupAsync(context.Background(), cache, testModelKey, read)
+	waitForModelReadWaiters(t, cache, testModelKey, 1)
+	close(stalled.release)
+	got := <-joined
+	assert.ErrorIs(t, got.err, readErr)
+	assert.NotErrorIs(t, got.err, errReadCancelled)
+	assert.Equal(t, int32(1), stalled.calls.Load())
 }
 
 func TestModelCache_ACancelledReadThatSucceedsIsKept(t *testing.T) {

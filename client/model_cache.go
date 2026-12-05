@@ -49,10 +49,17 @@ type modelRead[V any] struct {
 	cancel  _context.CancelFunc
 }
 
-// errReadCancelled is what a read cancelled because no call was waiting for it gives the
-// calls that started waiting for it after that. They didn't cancel it, so they don't get a
-// context error.
+// errReadCancelled is what calls get from a read that failed because it was cancelled,
+// which happens once no call is waiting for it. They started waiting after that and didn't
+// cancel it, so they don't get a context error.
 var errReadCancelled = errors.New("the model read was cancelled while no call was waiting for it")
+
+// failedByCancel reports whether a read failed because its context was cancelled, rather
+// than on its own, for example with a 401 that came before the cancellation. A request the
+// cancellation cut short fails with the context's error, possibly wrapped in a *url.Error.
+func failedByCancel(ctx _context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, ctx.Err())
+}
 
 // modelReader reads a model and returns what the cache keeps for it.
 type modelReader[V any] func(ctx _context.Context) (V, error)
@@ -69,8 +76,8 @@ func newModelCache[V any](capacity int) *modelCache[V] {
 // lookup returns the cached value for key, or reads it with read. hit is true only if the
 // value was already cached: a call that waits for a read in flight is a miss. Every call
 // still waiting when a read ends gets its result, including its error, or errReadCancelled if
-// the read failed after being cancelled. A call whose context ends first gets the context's
-// error.
+// the read failed because it was cancelled. A call whose context ends first gets the
+// context's error.
 //
 // A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
 func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read modelReader[V]) (value V, hit bool, err error) {
@@ -136,8 +143,9 @@ func (c *modelCache[V]) run(ctx _context.Context, key modelCacheKey, pending *mo
 	switch {
 	case err == nil:
 		c.storeLocked(key, value)
-	case ctx.Err() != nil:
-		// Every call that was waiting had left. Any call waiting now came in after that.
+	case failedByCancel(ctx, err):
+		// Every call that was waiting had left. Any call waiting now came in after that. A
+		// read that failed on its own keeps its error, so a 401 still fails the call.
 		err = errReadCancelled
 	}
 	pending.value, pending.err = value, err
