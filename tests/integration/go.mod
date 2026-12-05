@@ -2,7 +2,7 @@ module github.com/openfga/go-sdk/tests/integration
 
 go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 replace github.com/openfga/go-sdk => ../..
 
