@@ -10,31 +10,36 @@ In cases when metrics events are sent, they will not be viewable outside of infr
 
 ### Supported Metrics
 
-| Metric Name                      | Type      | Enabled by Default | Description                                                                       |
-| -------------------------------- | --------- | ------------------ | --------------------------------------------------------------------------------- |
-| `fga-client.request.duration`    | Histogram | Yes                | Total request time for FGA requests, in milliseconds                              |
-| `fga-client.query.duration`      | Histogram | Yes                | Time taken by the FGA server to process and evaluate the request, in milliseconds |
-| `fga-client.credentials.request` | Counter   | Yes                | Total number of new token requests initiated using the Client Credentials flow    |
+| Metric Name                               | Type      | Enabled by Default | Description                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------------------- | --------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fga-client.request.duration`             | Histogram | Yes                | Total request time for FGA requests, in milliseconds                                                                                                                                                                                                                                                                         |
+| `fga-client.query.duration`               | Histogram | Yes                | Time taken by the FGA server to process and evaluate the request, in milliseconds                                                                                                                                                                                                                                            |
+| `fga-client.credentials.request`          | Counter   | Yes                | Total number of new token requests initiated using the Client Credentials flow                                                                                                                                                                                                                                               |
+| `fga-client.batch_check.checks_requested` | Counter   | Yes                | Checks passed to `BatchCheck` with `MergeEquivalentChecks` on, in calls that go on to send them                                                                                                                                                                                                                              |
+| `fga-client.batch_check.checks_sent`      | Counter   | Yes                | Checks actually sent by `BatchCheck` with `MergeEquivalentChecks` on, counted when the FGA API answers each request, with results or an error                                                                                                                                                                                |
+| `fga-client.batch_check.merge_fallback`   | Counter   | Yes                | `BatchCheck` calls with `MergeEquivalentChecks` on that fell back to sending their checks unmerged, because the model read failed with an error that doesn't fail the call (such as a 429, a 5xx or a timeout), or the checks couldn't be grouped. Has the `http.response.status_code` of the failed read, when there is one |
+| `fga-client.model_cache.lookup`           | Counter   | Yes                | Authorization model cache lookups, one per `BatchCheck` call with `MergeEquivalentChecks` on, with a `hit` or `miss` result. Calls that wait for the same model read each count a miss                                                                                                                                       |
 
 ### Supported Attributes
 
-| Attribute Name                 | Type   | Enabled by Default | Description                                                                       |
-| ------------------------------ | ------ | ------------------ | --------------------------------------------------------------------------------- |
-| `fga-client.request.client_id` | string | Yes                | Client ID associated with the request, if any                                     |
-| `fga-client.request.method`    | string | Yes                | FGA method/action that was performed (e.g., Check, ListObjects) in TitleCase      |
-| `fga-client.request.model_id`  | string | Yes                | Authorization model ID that was sent as part of the request, if any               |
-| `fga-client.request.store_id`  | string | Yes                | Store ID that was sent as part of the request                                     |
-| `fga-client.response.model_id` | string | Yes                | Authorization model ID that the FGA server used                                   |
-| `fga-client.user`              | string | No                 | User associated with the action of the request for check and list users           |
-| `http.client.request.duration` | int    | No                 | Duration for the SDK to complete the request, in milliseconds                     |
-| `http.host`                    | string | Yes                | Host identifier of the origin the request was sent to                             |
-| `http.request.method`          | string | Yes                | HTTP method for the request                                                       |
-| `http.request.resend_count`    | int    | Yes                | Number of retries attempted, if any                                               |
-| `http.response.status_code`    | int    | Yes                | Status code of the response (e.g., `200` for success)                             |
-| `http.server.request.duration` | int    | No                 | Time taken by the FGA server to process and evaluate the request, in milliseconds |
-| `url.scheme`                   | string | Yes                | HTTP scheme of the request (`http`/`https`)                                       |
-| `url.full`                     | string | Yes                | Full URL of the request                                                           |
-| `user_agent.original`          | string | Yes                | User Agent used in the query                                                      |
+| Attribute Name                  | Type   | Enabled by Default | Description                                                                       |
+| ------------------------------- | ------ | ------------------ | --------------------------------------------------------------------------------- |
+| `fga-client.model_cache.result` | string | Yes                | Result of an authorization model cache lookup (`hit`/`miss`)                      |
+| `fga-client.request.client_id`  | string | Yes                | Client ID associated with the request, if any                                     |
+| `fga-client.request.method`     | string | Yes                | FGA method/action that was performed (e.g., Check, ListObjects) in TitleCase      |
+| `fga-client.request.model_id`   | string | Yes                | Authorization model ID that was sent as part of the request, if any               |
+| `fga-client.request.store_id`   | string | Yes                | Store ID that was sent as part of the request                                     |
+| `fga-client.response.model_id`  | string | Yes                | Authorization model ID that the FGA server used                                   |
+| `fga-client.user`               | string | No                 | User associated with the action of the request for check and list users           |
+| `http.client.request.duration`  | int    | No                 | Duration for the SDK to complete the request, in milliseconds                     |
+| `http.host`                     | string | Yes                | Host identifier of the origin the request was sent to                             |
+| `http.request.method`           | string | Yes                | HTTP method for the request                                                       |
+| `http.request.resend_count`     | int    | Yes                | Number of retries attempted, if any                                               |
+| `http.response.status_code`     | int    | Yes                | Status code of the response (e.g., `200` for success)                             |
+| `http.server.request.duration`  | int    | No                 | Time taken by the FGA server to process and evaluate the request, in milliseconds |
+| `url.scheme`                    | string | Yes                | HTTP scheme of the request (`http`/`https`)                                       |
+| `url.full`                      | string | Yes                | Full URL of the request                                                           |
+| `user_agent.original`           | string | Yes                | User Agent used in the query                                                      |
 
 ## Customizing Reporting
 
