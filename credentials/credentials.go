@@ -183,7 +183,10 @@ func buildApiTokenURL(issuer string) (string, error) {
 		return "", err
 	}
 	if u.Scheme == "" {
-		u, _ = url.Parse(fmt.Sprintf("https://%s", issuer))
+		u, err = url.Parse(fmt.Sprintf("https://%s", issuer))
+		if err != nil {
+			return "", err
+		}
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("invalid issuer scheme '%s' (must be http or https)", u.Scheme)
 	}
