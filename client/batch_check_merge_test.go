@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/openfga/language/pkg/go/equivalentchecks"
+	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 
 	fgaSdk "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/oauth2"

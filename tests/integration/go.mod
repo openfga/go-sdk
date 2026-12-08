@@ -46,7 +46,7 @@ require (
 	github.com/moby/term v0.5.2 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
-	github.com/openfga/language/pkg/go/equivalentchecks v0.0.0-20261208034837-656ac0fbe687 // indirect
+	github.com/openfga/language/pkg/go/utils/equivalentchecks v0.0.0-20261208040450-2d116b06a16d // indirect
 	github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.6 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect

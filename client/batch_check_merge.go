@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"strconv"
 
-	"github.com/openfga/language/pkg/go/equivalentchecks"
+	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 
 	fgaSdk "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/internal/constants"

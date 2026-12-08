@@ -14,8 +14,8 @@ github.com/jarcoal/httpmock v1.4.2 h1:dKwiP/9zITCPfBLsDn3kchbSOu16JrnxtVEmL0fPRc
 github.com/jarcoal/httpmock v1.4.2/go.mod h1:ftW1xULwo+j0R0JJkJIIi7UKigZUXCLLanykgjwBXL0=
 github.com/maxatome/go-testdeep v1.14.0 h1:rRlLv1+kI8eOI3OaBXZwb3O7xY3exRzdW5QyX48g9wI=
 github.com/maxatome/go-testdeep v1.14.0/go.mod h1:lPZc/HAcJMP92l7yI6TRz1aZN5URwUBUAfUNvrclaNM=
-github.com/openfga/language/pkg/go/equivalentchecks v0.0.0-20261208034837-656ac0fbe687 h1:MysBD0LIsRJOjb6uUSYlXWhIOute43Ln+y+00Fb+A/Q=
-github.com/openfga/language/pkg/go/equivalentchecks v0.0.0-20261208034837-656ac0fbe687/go.mod h1:zQU1h1G1OfxyZ4KzJXLE6FRTZCZMjugDVw/2UDeEr64=
+github.com/openfga/language/pkg/go/utils/equivalentchecks v0.0.0-20261208040450-2d116b06a16d h1:/QDADAWfnC9UEllOkDN0QO9SLnEnV2lgbBVDeqhiG9I=
+github.com/openfga/language/pkg/go/utils/equivalentchecks v0.0.0-20261208040450-2d116b06a16d/go.mod h1:mhAJskYsOAcXAvUDlrZHsF+PqwruIJjKwileRmAXVFg=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/sourcegraph/conc v0.3.0 h1:OQTbbt6P72L20UqAkXXuLOj79LfEanQ+YQFNpLA9ySo=
 github.com/sourcegraph/conc v0.3.0/go.mod h1:Sdozi7LEKbFPqYX2/J+iBAM6HpqSLTASQIKqDmF7Mt0=

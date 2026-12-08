@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/openfga/language/pkg/go/equivalentchecks"
+	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 	"github.com/sourcegraph/conc/pool"
 
 	fgaSdk "github.com/openfga/go-sdk"
