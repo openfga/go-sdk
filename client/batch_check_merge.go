@@ -352,7 +352,7 @@ func toEquivalentTuples(tuples []ClientContextualTupleKey) []equivalentchecks.Tu
 }
 
 // mapValue returns the map a context points to, or nil for no context.
-func mapValue(context *map[string]interface{}) any {
+func mapValue(context *map[string]interface{}) map[string]interface{} {
 	if context == nil {
 		return nil
 	}
