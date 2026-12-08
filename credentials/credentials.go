@@ -178,15 +178,19 @@ func (c *Credentials) GetHttpClientAndHeaderOverridesWithBase(retryParams retryu
 
 var defaultTokenEndpointPath = "oauth/token"
 
+var errInvalidIssuerURL = errors.New("issuer is not a valid URL")
+
 func buildApiTokenURL(issuer string) (string, error) {
+	// Parse errors quote parts of the input, which can include credentials, so
+	// they are replaced with a fixed message.
 	u, err := url.Parse(issuer)
 	if err != nil {
-		return "", withoutURL(err)
+		return "", errInvalidIssuerURL
 	}
 	if u.Scheme == "" {
 		u, err = url.Parse(fmt.Sprintf("https://%s", issuer))
 		if err != nil {
-			return "", withoutURL(err)
+			return "", errInvalidIssuerURL
 		}
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("invalid issuer scheme '%s' (must be http or https)", u.Scheme)
@@ -198,14 +202,4 @@ func buildApiTokenURL(issuer string) (string, error) {
 		u.Path = defaultTokenEndpointPath
 	}
 	return u.String(), nil
-}
-
-// withoutURL drops the URL that url.Parse puts in its errors, so credentials
-// embedded in the issuer don't end up in error messages.
-func withoutURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
-	}
-	return err
 }
