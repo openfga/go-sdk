@@ -34,6 +34,7 @@ func FuzzValidateCredentialsConfig(f *testing.F) {
 		u, err := url.Parse(tokenURL)
 		require.NoError(t, err)
 		require.Contains(t, []string{"http", "https"}, u.Scheme)
+		require.NotEmpty(t, u.Host)
 
 		require.NoError(t, creds.ValidateCredentialsConfig())
 		require.Equal(t, tokenURL, creds.Config.ClientCredentialsApiTokenIssuer)

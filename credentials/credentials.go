@@ -74,7 +74,7 @@ func (c *Credentials) ValidateCredentialsConfig() error {
 		}
 		tokenURL, err := buildApiTokenURL(conf.ClientCredentialsApiTokenIssuer)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid CredentialsConfig.ApiTokenIssuer: %w", err)
 		}
 		conf.ClientCredentialsApiTokenIssuer = tokenURL
 	}
@@ -189,6 +189,9 @@ func buildApiTokenURL(issuer string) (string, error) {
 		}
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("invalid issuer scheme '%s' (must be http or https)", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("issuer '%s' has no host", issuer)
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = defaultTokenEndpointPath
