@@ -13,6 +13,8 @@ func TestValidateCredentialsConfigRejectsInvalidTokenIssuer(t *testing.T) {
 		"issuer.fga.example ", // trailing space, e.g. from an environment variable
 		"https://",
 		"https:///oauth/token",
+		"https:client-id:example-secret@issuer.fga.example",
+		"example-secret@issuer fga.example",
 	} {
 		t.Run(issuer, func(t *testing.T) {
 			t.Parallel()
@@ -26,7 +28,9 @@ func TestValidateCredentialsConfigRejectsInvalidTokenIssuer(t *testing.T) {
 				},
 			}
 
-			require.ErrorContains(t, creds.ValidateCredentialsConfig(), "invalid CredentialsConfig.ApiTokenIssuer")
+			err := creds.ValidateCredentialsConfig()
+			require.ErrorContains(t, err, "invalid CredentialsConfig.ApiTokenIssuer")
+			require.NotContains(t, err.Error(), "example-secret")
 		})
 	}
 }

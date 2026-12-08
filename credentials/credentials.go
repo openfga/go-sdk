@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -180,21 +181,31 @@ var defaultTokenEndpointPath = "oauth/token"
 func buildApiTokenURL(issuer string) (string, error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
-		return "", err
+		return "", withoutURL(err)
 	}
 	if u.Scheme == "" {
 		u, err = url.Parse(fmt.Sprintf("https://%s", issuer))
 		if err != nil {
-			return "", err
+			return "", withoutURL(err)
 		}
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("invalid issuer scheme '%s' (must be http or https)", u.Scheme)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("issuer '%s' has no host", issuer)
+		return "", errors.New("issuer has no host")
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = defaultTokenEndpointPath
 	}
 	return u.String(), nil
+}
+
+// withoutURL drops the URL that url.Parse puts in its errors, so credentials
+// embedded in the issuer don't end up in error messages.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
