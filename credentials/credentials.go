@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -74,7 +75,7 @@ func (c *Credentials) ValidateCredentialsConfig() error {
 		}
 		tokenURL, err := buildApiTokenURL(conf.ClientCredentialsApiTokenIssuer)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid CredentialsConfig.ApiTokenIssuer: %w", err)
 		}
 		conf.ClientCredentialsApiTokenIssuer = tokenURL
 	}
@@ -177,15 +178,25 @@ func (c *Credentials) GetHttpClientAndHeaderOverridesWithBase(retryParams retryu
 
 var defaultTokenEndpointPath = "oauth/token"
 
+var errInvalidIssuerURL = errors.New("issuer is not a valid URL")
+
 func buildApiTokenURL(issuer string) (string, error) {
+	// Parse errors quote parts of the input, which can include credentials, so
+	// they are replaced with a fixed message.
 	u, err := url.Parse(issuer)
 	if err != nil {
-		return "", err
+		return "", errInvalidIssuerURL
 	}
 	if u.Scheme == "" {
-		u, _ = url.Parse(fmt.Sprintf("https://%s", issuer))
+		u, err = url.Parse(fmt.Sprintf("https://%s", issuer))
+		if err != nil {
+			return "", errInvalidIssuerURL
+		}
 	} else if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("invalid issuer scheme '%s' (must be http or https)", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", errors.New("issuer has no host")
 	}
 	if u.Path == "" || u.Path == "/" {
 		u.Path = defaultTokenEndpointPath
