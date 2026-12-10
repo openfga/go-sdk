@@ -616,3 +616,27 @@ func TestApiClientWithCredentials(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleAPIErrorKeepsTheModelDecodeError(t *testing.T) {
+	const storeID = "01GXSB9YR785C4FYS3C0RTG7B2"
+
+	client := NewAPIClient(&Configuration{ApiUrl: constants.TestApiUrl})
+	req, err := http.NewRequest(http.MethodPost, constants.TestApiUrl+"/stores/"+storeID+"/check", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError} {
+		resp := &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Request: req}
+
+		err := client.handleAPIError(resp, []byte("not json"), nil, "Check", storeID)
+
+		var apiErr interface{ ModelDecodeError() error }
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("status %d: got %T, want an error with ModelDecodeError", status, err)
+		}
+		if decodeErr := apiErr.ModelDecodeError(); decodeErr == nil || !strings.Contains(decodeErr.Error(), "invalid character") {
+			t.Errorf("status %d: ModelDecodeError() = %v, want the JSON decode error", status, decodeErr)
+		}
+	}
+}
