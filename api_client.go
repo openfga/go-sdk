@@ -399,7 +399,7 @@ func (c *APIClient) handleAPIError(httpResponse *http.Response, responseBody []b
 		var v ValidationErrorMessageResponse
 		errBody := c.decode(&v, responseBody, httpResponse.Header.Get("Content-Type"))
 		if errBody != nil {
-			err.modelDecodeError = err
+			err.modelDecodeError = errBody
 			return err
 		}
 		err.model = v
@@ -415,7 +415,7 @@ func (c *APIClient) handleAPIError(httpResponse *http.Response, responseBody []b
 		var v PathUnknownErrorMessageResponse
 		errBody := c.decode(&v, responseBody, httpResponse.Header.Get("Content-Type"))
 		if errBody != nil {
-			err.modelDecodeError = err
+			err.modelDecodeError = errBody
 			return err
 		}
 		err.model = v
@@ -432,7 +432,7 @@ func (c *APIClient) handleAPIError(httpResponse *http.Response, responseBody []b
 			var v InternalErrorMessageResponse
 			errBody := c.decode(&v, responseBody, httpResponse.Header.Get("Content-Type"))
 			if errBody != nil {
-				err.modelDecodeError = err
+				err.modelDecodeError = errBody
 				return err
 			}
 			err.model = v
@@ -445,7 +445,7 @@ func (c *APIClient) handleAPIError(httpResponse *http.Response, responseBody []b
 		var v ErrorResponse
 		errBody := c.decode(&v, responseBody, httpResponse.Header.Get("Content-Type"))
 		if errBody != nil {
-			err.modelDecodeError = err
+			err.modelDecodeError = errBody
 			return err
 		}
 		err.model = v
