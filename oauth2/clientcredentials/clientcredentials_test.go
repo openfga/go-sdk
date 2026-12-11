@@ -6,12 +6,19 @@ package clientcredentials
 
 import (
 	"context"
-	"github.com/openfga/go-sdk/oauth2/internal"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/openfga/go-sdk/internal/tokenfailure"
+	"github.com/openfga/go-sdk/oauth2"
+	"github.com/openfga/go-sdk/oauth2/internal"
 )
 
 func newConf(serverURL string) *Config {
@@ -138,4 +145,168 @@ func TestTokenRefreshRequest(t *testing.T) {
 	conf := newConf(ts.URL)
 	c := conf.Client(context.Background())
 	_, _ = c.Get(ts.URL + "/somethingelse")
+}
+
+func TestClientTokenErrors(t *testing.T) {
+	issuerDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	issuerDownURL := issuerDown.URL
+	issuerDown.Close()
+
+	tests := []struct {
+		name       string
+		issuerURL  func(t *testing.T) string
+		wantStatus int
+	}{
+		{
+			name: "issuer returns 429",
+			issuerURL: func(t *testing.T) string {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusTooManyRequests)
+				}))
+				t.Cleanup(ts.Close)
+				return ts.URL
+			},
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name: "issuer returns 400",
+			issuerURL: func(t *testing.T) string {
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusBadRequest)
+				}))
+				t.Cleanup(ts.Close)
+				return ts.URL
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:      "issuer unreachable",
+			issuerURL: func(t *testing.T) string { return issuerDownURL },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			internal.ResetAuthCache()
+			var apiCalls atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiCalls.Add(1)
+			}))
+			defer api.Close()
+
+			client := newConf(tc.issuerURL(t)).Client(context.Background())
+			res, err := client.Get(api.URL)
+			if res != nil {
+				_ = res.Body.Close()
+				t.Fatalf("Response = %v; want nil", res)
+			}
+			if apiCalls.Load() != 0 {
+				t.Errorf("API was called %d times without a token; want 0", apiCalls.Load())
+			}
+
+			var tokenErr *oauth2.TokenError
+			if !errors.As(err, &tokenErr) {
+				t.Fatalf("errors.As(%v, *oauth2.TokenError) = false; want true", err)
+			}
+
+			var retrieveErr *oauth2.RetrieveError
+			isRetrieveErr := errors.As(err, &retrieveErr)
+			if tc.wantStatus == 0 {
+				if isRetrieveErr {
+					t.Errorf("errors.As(err, *oauth2.RetrieveError) = true for a network error; want false")
+				}
+				return
+			}
+			if !isRetrieveErr {
+				t.Fatalf("errors.As(%v, *oauth2.RetrieveError) = false; want true", err)
+			}
+			if retrieveErr.Response.StatusCode != tc.wantStatus {
+				t.Errorf("StatusCode = %d; want %d", retrieveErr.Response.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestClientTokenRequestTimeout(t *testing.T) {
+	internal.ResetAuthCache()
+	release := make(chan struct{})
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Doesn't answer until the test ends, so the token request times out.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer issuer.Close()
+	defer close(release)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer api.Close()
+
+	// The token request uses this client, with its timeout.
+	base := &http.Client{Timeout: 20 * time.Millisecond, Transport: &http.Transport{}}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, base)
+	res, err := newConf(issuer.URL).Client(ctx).Get(api.URL)
+	if res != nil {
+		_ = res.Body.Close()
+		t.Fatalf("Response = %v; want nil", res)
+	}
+
+	var tokenErr *oauth2.TokenError
+	if !errors.As(err, &tokenErr) {
+		t.Fatalf("errors.As(%v, *oauth2.TokenError) = false; want true", err)
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) || !urlErr.Timeout() {
+		t.Errorf("(*url.Error).Timeout() = false for %v; want true", err)
+	}
+	if !os.IsTimeout(err) {
+		t.Errorf("os.IsTimeout(%v) = false; want true", err)
+	}
+}
+
+// When the API client has a Timeout too, http.Client replaces the TokenError with an
+// error that keeps only its message. The request's context still records the failure.
+func TestClientTokenRequestTimeoutMarksTheRequest(t *testing.T) {
+	internal.ResetAuthCache()
+	release := make(chan struct{})
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer issuer.Close()
+	defer close(release)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer api.Close()
+
+	// Like the SDK's client credentials: the API client is a copy of the base client.
+	base := &http.Client{Timeout: 20 * time.Millisecond, Transport: &http.Transport{}}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, base)
+	client := *base
+	client.Transport = &oauth2.Transport{Base: base.Transport, Source: newConf(issuer.URL).TokenSource(ctx)}
+
+	requestCtx, marker := tokenfailure.WithMarker(context.Background())
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, api.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := client.Do(req)
+	if res != nil {
+		_ = res.Body.Close()
+		t.Fatalf("Response = %v; want nil", res)
+	}
+
+	var tokenErr *oauth2.TokenError
+	if errors.As(err, &tokenErr) {
+		t.Logf("http.Client kept the TokenError: %v", err)
+	}
+	if !os.IsTimeout(err) {
+		t.Errorf("os.IsTimeout(%v) = false; want true", err)
+	}
+	if !marker.Marked() {
+		t.Errorf("Marked() = false; want true")
+	}
 }
