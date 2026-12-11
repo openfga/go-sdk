@@ -558,16 +558,14 @@ func TestHandleAPIErrorKeepsTheModelDecodeError(t *testing.T) {
 
 func TestApiClientsDoNotGrowTheTelemetryRegistry(t *testing.T) {
 	// Not parallel: it reads the process-wide telemetry registry, which parallel tests could write to.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"stores":[],"continuation_token":""}`))
-	}))
-	defer server.Close()
+	transport := httpmock.NewMockTransport()
+	transport.RegisterResponder(http.MethodGet, constants.TestApiUrl+"/stores",
+		httpmock.NewStringResponder(http.StatusOK, `{"stores":[],"continuation_token":""}`).HeaderSet(http.Header{"Content-Type": {"application/json"}}))
 
 	for range 20 {
 		cfg := Configuration{
-			HTTPClient: &http.Client{Timeout: 10 * time.Second},
-			ApiUrl:     server.URL,
+			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+			ApiUrl:     constants.TestApiUrl,
 		}
 		client := NewAPIClient(&cfg)
 
@@ -660,5 +658,71 @@ func TestApiClientUsesReplacedTelemetryConfiguration(t *testing.T) {
 	}
 	if m.Configuration != replaced.Metrics {
 		t.Fatalf("metrics still use the telemetry configuration from construction time")
+	}
+}
+
+func TestApiClientsReusingConfigurationKeepHTTPClientSettings(t *testing.T) {
+	t.Parallel()
+
+	base := sentinelTransport{}
+	cfg := Configuration{
+		ApiUrl:     "http://localhost:8080",
+		HTTPClient: &http.Client{Transport: base},
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "id",
+				ClientCredentialsClientSecret:   "secret",
+				ClientCredentialsApiTokenIssuer: "http://localhost:8080/oauth/token",
+			},
+		},
+		DefaultHeaders: map[string]string{},
+	}
+
+	_ = NewAPIClient(&cfg)
+	cfg.HTTPClient.Timeout = 2 * time.Second
+	_ = NewAPIClient(&cfg)
+
+	if cfg.HTTPClient.Timeout != 2*time.Second {
+		t.Fatalf("the timeout set after the first client was lost, got %v", cfg.HTTPClient.Timeout)
+	}
+	authTransport, ok := cfg.HTTPClient.Transport.(*oauth2.Transport)
+	if !ok {
+		t.Fatalf("expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
+	}
+	if authTransport.Base != base {
+		t.Fatalf("the OAuth transport wraps %T instead of the original transport", authTransport.Base)
+	}
+}
+
+func TestApiClientUsesDefaultTelemetryWhenConfigurationIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	client := NewAPIClient(&Configuration{
+		ApiUrl:    "http://localhost:8080",
+		Telemetry: &telemetry.Configuration{Metrics: &telemetry.MetricsConfiguration{}},
+	})
+	client.GetConfig().Telemetry = nil
+
+	m, ok := client.metrics().(*telemetry.Metrics)
+	if !ok {
+		t.Fatalf("unexpected metrics type %T", client.metrics())
+	}
+	if m.Configuration == nil || m.Configuration.METRIC_HISTOGRAM_REQUEST_DURATION == nil {
+		t.Fatalf("metrics still use the empty configuration after it was removed")
+	}
+	if client.metrics() != m {
+		t.Fatalf("a new telemetry instance was created on every call")
+	}
+}
+
+func TestApiClientCopiesShareTelemetry(t *testing.T) {
+	t.Parallel()
+
+	client := NewAPIClient(&Configuration{ApiUrl: "http://localhost:8080"})
+	clientCopy := *client
+
+	if clientCopy.metrics() != client.metrics() {
+		t.Fatalf("a copy of the client doesn't use the client's telemetry")
 	}
 }

@@ -42,16 +42,23 @@ type APIClient struct {
 	cfg    *Configuration
 	common service // Reuse a single struct instead of allocating one for each service on the heap.
 
-	// telemetry records the metrics of this client. It is created once per client, so that it is
-	// released with the client instead of being kept in the process-wide telemetry registry.
-	telemetry *telemetry.Telemetry
-	// telemetryConfig is the configuration that telemetry was created for.
-	telemetryConfig *telemetry.Configuration
-	telemetryLock   sync.Mutex
+	// telemetry holds the metrics of this client. It is a pointer so that copies of the client
+	// (OpenFgaClient embeds APIClient by value) share it and its lock.
+	telemetry *clientTelemetry
 
 	// API Services
 
 	OpenFgaApi OpenFgaApi
+}
+
+// clientTelemetry is created once per client, so that it is released with the client instead of
+// being kept in the process-wide telemetry registry.
+type clientTelemetry struct {
+	lock     sync.Mutex
+	instance *telemetry.Telemetry
+	// config is the configuration that instance was created for. nil means the default
+	// configuration, used when the client's configuration was replaced with nil.
+	config *telemetry.Configuration
 }
 
 type service struct {
@@ -65,7 +72,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	if cfg.Telemetry == nil {
 		cfg.Telemetry = telemetry.DefaultTelemetryConfiguration()
 	}
-	clientTelemetry, _ := telemetry.Configure(cfg.Telemetry)
+	telemetryInstance, _ := telemetry.Configure(cfg.Telemetry)
 
 	// Set default HTTP client if none provided
 	if cfg.HTTPClient == nil {
@@ -79,12 +86,16 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 		if clientCredentials.Context == nil {
 			clientCredentials.Context = context.Background()
 		}
-		clientCredentials.Context = telemetry.Bind(clientCredentials.Context, clientTelemetry)
+		clientCredentials.Context = telemetry.Bind(clientCredentials.Context, telemetryInstance)
 		// When the configuration is reused, wrap the original HTTP client again instead of the
 		// OAuth client of a previous API client, which would keep that client's telemetry reachable.
 		baseClient := cfg.HTTPClient
 		if cfg.oauthClient != nil && baseClient == cfg.oauthClient {
-			baseClient = cfg.oauthBaseClient
+			// Keep the current settings of the client (Timeout, Jar, CheckRedirect), which the
+			// caller may have changed since, and only drop the OAuth transport layer.
+			unwrapped := *cfg.oauthClient
+			unwrapped.Transport = cfg.oauthBaseClient.Transport
+			baseClient = &unwrapped
 		}
 		var httpClient, headers = clientCredentials.GetHttpClientAndHeaderOverridesWithBase(retryutils.GetRetryParamsOrDefault(cfg.RetryParams), cfg.Debug, baseClient)
 
@@ -104,8 +115,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 
 	c := &APIClient{}
 	c.cfg = cfg
-	c.telemetry = clientTelemetry
-	c.telemetryConfig = cfg.Telemetry
+	c.telemetry = &clientTelemetry{instance: telemetryInstance, config: cfg.Telemetry}
 	c.common.client = c
 	c.common.RetryParams = cfg.RetryParams
 
@@ -118,15 +128,20 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 // metrics returns the metrics of this client. A client that wasn't created with NewAPIClient has no
 // telemetry instance of its own and falls back to the process-wide one for its configuration.
 func (c *APIClient) metrics() telemetry.MetricsInterface {
-	c.telemetryLock.Lock()
-	defer c.telemetryLock.Unlock()
-	if c.telemetry != nil {
-		// The configuration may have been replaced since the client was created.
-		if c.telemetryConfig != c.cfg.Telemetry && c.cfg.Telemetry != nil {
-			c.telemetry, _ = telemetry.Configure(c.cfg.Telemetry)
-			c.telemetryConfig = c.cfg.Telemetry
+	if t := c.telemetry; t != nil {
+		t.lock.Lock()
+		defer t.lock.Unlock()
+		// The configuration may have been replaced since the client was created. A nil
+		// configuration means the default one, like for telemetry.GetMetrics.
+		if t.config != c.cfg.Telemetry {
+			config := c.cfg.Telemetry
+			if config == nil {
+				config = telemetry.DefaultTelemetryConfiguration()
+			}
+			t.instance, _ = telemetry.Configure(config)
+			t.config = c.cfg.Telemetry
 		}
-		return c.telemetry.Metrics
+		return t.instance.Metrics
 	}
 	return telemetry.GetMetrics(telemetry.TelemetryFactoryParameters{Configuration: c.cfg.Telemetry})
 }
