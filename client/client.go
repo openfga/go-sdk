@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 	"github.com/sourcegraph/conc/pool"
 
 	fgaSdk "github.com/openfga/go-sdk"
@@ -66,6 +67,9 @@ type OpenFgaClient struct {
 	config ClientConfiguration
 	SdkClient
 	fgaSdk.APIClient
+
+	// modelCache is a pointer, so copies of the client share it.
+	modelCache *modelCache[*equivalentchecks.Aliases]
 }
 
 func NewSdkClient(cfg *ClientConfiguration) (*OpenFgaClient, error) {
@@ -103,8 +107,9 @@ func NewSdkClient(cfg *ClientConfiguration) (*OpenFgaClient, error) {
 	apiClient := fgaSdk.NewAPIClient(apiConfiguration)
 
 	return &OpenFgaClient{
-		config:    clientConfig,
-		APIClient: *apiClient,
+		config:     clientConfig,
+		APIClient:  *apiClient,
+		modelCache: newModelCache[*equivalentchecks.Aliases](modelCacheSize),
 	}, nil
 }
 
@@ -150,6 +155,24 @@ type BatchCheckOptions struct {
 	MaxParallelRequests  *int32                        `json:"max_parallel_requests,omitempty"`
 	MaxBatchSize         *int32                        `json:"max_batch_size,omitempty"`
 	Consistency          *fgaSdk.ConsistencyPreference `json:"consistency,omitempty"`
+
+	// MergeEquivalentChecks sends checks that are certain to get the same answer only once,
+	// and copies the answer back to each of them. Two kinds of checks merge: aliases (like
+	// define can_share: can_view) and exact repeats. nil or false leaves it off.
+	//
+	// It needs an authorization model ID, in these options or on the client, and read access
+	// to that model. The client keeps up to 32 models it has read, dropping the least recently
+	// used one, and reads a model again when it doesn't have it. So create the client once and
+	// reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
+	// the option off.
+	//
+	// The call fails before anything is sent if the SDK can't get an access token, the store
+	// or model doesn't exist, or reading the model returns a 401 or 403. If the model read
+	// fails for another reason, like a 429, a 5xx, an HTTP client timeout or a network error,
+	// the checks are sent unmerged and a warning is logged with log/slog. The model read isn't
+	// retried. If the call's context ends first, the call returns the context's error and
+	// sends nothing.
+	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 
 type ClientPaginationOptions struct {
@@ -2415,6 +2438,10 @@ func (client *OpenFgaClient) BatchCheckExecute(request SdkClientBatchCheckReques
 	authorizationModelId, err := client.getAuthorizationModelId(options.AuthorizationModelId)
 	if err != nil {
 		return nil, err
+	}
+
+	if mergeEquivalentChecksEnabled(options) {
+		return client.mergedBatchCheck(ctx, *storeId, *authorizationModelId, body.Checks, options)
 	}
 
 	results, _, err := client.sendBatchChecks(ctx, *storeId, authorizationModelId, body.Checks, options)
