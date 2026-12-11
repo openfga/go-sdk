@@ -13,5 +13,5 @@ jobs:
   pr-title-check:
     permissions:
       pull-requests: read
-    uses: openfga/.github/.github/workflows/pr-title-check.yml@9365e1b3f3e02ee07c007147e8a64f5dc881b47f # pin@main
+    uses: openfga/.github/.github/workflows/pr-title-check.yml@998d8e629c0362827ca44739ebcc85e003fe2ff1 # pin@main
 

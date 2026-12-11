@@ -125,4 +125,4 @@ jobs:
     needs: [verify-version]
     permissions:
       contents: write
-    uses: openfga/.github/.github/workflows/undraft-release.yml@9365e1b3f3e02ee07c007147e8a64f5dc881b47f # pin@main
+    uses: openfga/.github/.github/workflows/undraft-release.yml@998d8e629c0362827ca44739ebcc85e003fe2ff1 # pin@main
