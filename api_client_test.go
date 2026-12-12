@@ -19,6 +19,7 @@ import (
 	"github.com/openfga/go-sdk/internal/constants"
 	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
+	"github.com/stretchr/testify/require"
 )
 
 type countingRoundTripper struct {
@@ -554,4 +555,149 @@ func TestHandleAPIErrorKeepsTheModelDecodeError(t *testing.T) {
 			t.Errorf("status %d: ModelDecodeError() = %v, want the JSON decode error", status, decodeErr)
 		}
 	}
+}
+
+func TestApiClientsDoNotGrowTheTelemetryRegistry(t *testing.T) {
+	// Not parallel: it reads the process-wide telemetry registry, which parallel tests could write to.
+	transport := httpmock.NewMockTransport()
+	transport.RegisterResponder(http.MethodGet, constants.TestApiUrl+"/stores",
+		httpmock.NewStringResponder(http.StatusOK, `{"stores":[],"continuation_token":""}`).HeaderSet(http.Header{"Content-Type": {"application/json"}}))
+
+	for range 20 {
+		cfg := Configuration{
+			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+			ApiUrl:     constants.TestApiUrl,
+		}
+		client := NewAPIClient(&cfg)
+
+		_, _, err := client.OpenFgaApi.ListStores(context.Background()).Execute()
+		require.NoError(t, err, "ListStores failed")
+
+		// Each client records its metrics with its own telemetry instance, so creating clients
+		// doesn't leave entries behind in the registry.
+		_, registered := telemetry.TelemetryInstances[cfg.Telemetry]
+		require.False(t, registered, "the client's telemetry configuration was added to the process-wide registry")
+	}
+}
+
+func TestApiClientsDoNotChangeSharedCredentials(t *testing.T) {
+	t.Parallel()
+
+	sharedCredentials := &credentials.Credentials{
+		Method: credentials.CredentialsMethodApiToken,
+		Config: &credentials.Config{ApiToken: "some-token"},
+	}
+
+	for range 3 {
+		cfg := Configuration{
+			ApiUrl:         "http://localhost:8080",
+			HTTPClient:     &http.Client{},
+			Credentials:    sharedCredentials,
+			DefaultHeaders: map[string]string{},
+		}
+		_ = NewAPIClient(&cfg)
+	}
+
+	// The clients bind their telemetry to their own copy of the credentials, so the shared
+	// credentials don't keep any of them reachable.
+	require.Nil(t, sharedCredentials.Context, "the shared credentials' context was changed")
+}
+
+type sentinelTransport struct{}
+
+func (sentinelTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("not used")
+}
+
+func TestApiClientsReusingConfigurationDoNotStackOAuthClients(t *testing.T) {
+	t.Parallel()
+
+	base := sentinelTransport{}
+	cfg := Configuration{
+		ApiUrl:     "http://localhost:8080",
+		HTTPClient: &http.Client{Transport: base},
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "id",
+				ClientCredentialsClientSecret:   "secret",
+				ClientCredentialsApiTokenIssuer: "http://localhost:8080/oauth/token",
+			},
+		},
+		DefaultHeaders: map[string]string{},
+	}
+
+	for range 3 {
+		_ = NewAPIClient(&cfg)
+	}
+
+	authTransport, ok := cfg.HTTPClient.Transport.(*oauth2.Transport)
+	require.True(t, ok, "expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
+	require.Equal(t, base, authTransport.Base, "the OAuth transport wraps %T instead of the original transport", authTransport.Base)
+}
+
+func TestApiClientUsesReplacedTelemetryConfiguration(t *testing.T) {
+	t.Parallel()
+
+	client := NewAPIClient(&Configuration{ApiUrl: "http://localhost:8080"})
+
+	replaced := &telemetry.Configuration{Metrics: &telemetry.MetricsConfiguration{}}
+	client.GetConfig().Telemetry = replaced
+
+	m, ok := client.metrics().(*telemetry.Metrics)
+	require.True(t, ok, "unexpected metrics type %T", client.metrics())
+	require.Same(t, replaced.Metrics, m.Configuration, "metrics still use the telemetry configuration from construction time")
+}
+
+func TestApiClientsReusingConfigurationKeepHTTPClientSettings(t *testing.T) {
+	t.Parallel()
+
+	base := sentinelTransport{}
+	cfg := Configuration{
+		ApiUrl:     "http://localhost:8080",
+		HTTPClient: &http.Client{Transport: base},
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "id",
+				ClientCredentialsClientSecret:   "secret",
+				ClientCredentialsApiTokenIssuer: "http://localhost:8080/oauth/token",
+			},
+		},
+		DefaultHeaders: map[string]string{},
+	}
+
+	_ = NewAPIClient(&cfg)
+	cfg.HTTPClient.Timeout = 2 * time.Second
+	_ = NewAPIClient(&cfg)
+
+	require.Equal(t, 2*time.Second, cfg.HTTPClient.Timeout, "the timeout set after the first client was lost")
+	authTransport, ok := cfg.HTTPClient.Transport.(*oauth2.Transport)
+	require.True(t, ok, "expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
+	require.Equal(t, base, authTransport.Base, "the OAuth transport wraps %T instead of the original transport", authTransport.Base)
+}
+
+func TestApiClientUsesDefaultTelemetryWhenConfigurationIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	client := NewAPIClient(&Configuration{
+		ApiUrl:    "http://localhost:8080",
+		Telemetry: &telemetry.Configuration{Metrics: &telemetry.MetricsConfiguration{}},
+	})
+	client.GetConfig().Telemetry = nil
+
+	m, ok := client.metrics().(*telemetry.Metrics)
+	require.True(t, ok, "unexpected metrics type %T", client.metrics())
+	require.NotNil(t, m.Configuration, "metrics still use the empty configuration after it was removed")
+	require.NotNil(t, m.Configuration.METRIC_HISTOGRAM_REQUEST_DURATION, "metrics still use the empty configuration after it was removed")
+	require.Same(t, m, client.metrics(), "a new telemetry instance was created on every call")
+}
+
+func TestApiClientCopiesShareTelemetry(t *testing.T) {
+	t.Parallel()
+
+	client := NewAPIClient(&Configuration{ApiUrl: "http://localhost:8080"})
+	clientCopy := *client
+
+	require.Same(t, client.metrics(), clientCopy.metrics(), "a copy of the client doesn't use the client's telemetry")
 }
