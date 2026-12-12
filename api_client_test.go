@@ -19,6 +19,7 @@ import (
 	"github.com/openfga/go-sdk/internal/constants"
 	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
+	"github.com/stretchr/testify/require"
 )
 
 type countingRoundTripper struct {
@@ -570,15 +571,12 @@ func TestApiClientsDoNotGrowTheTelemetryRegistry(t *testing.T) {
 		client := NewAPIClient(&cfg)
 
 		_, _, err := client.OpenFgaApi.ListStores(context.Background()).Execute()
-		if err != nil {
-			t.Fatalf("ListStores failed: %v", err)
-		}
+		require.NoError(t, err, "ListStores failed")
 
 		// Each client records its metrics with its own telemetry instance, so creating clients
 		// doesn't leave entries behind in the registry.
-		if _, registered := telemetry.TelemetryInstances[cfg.Telemetry]; registered {
-			t.Fatalf("the client's telemetry configuration was added to the process-wide registry")
-		}
+		_, registered := telemetry.TelemetryInstances[cfg.Telemetry]
+		require.False(t, registered, "the client's telemetry configuration was added to the process-wide registry")
 	}
 }
 
@@ -602,9 +600,7 @@ func TestApiClientsDoNotChangeSharedCredentials(t *testing.T) {
 
 	// The clients bind their telemetry to their own copy of the credentials, so the shared
 	// credentials don't keep any of them reachable.
-	if sharedCredentials.Context != nil {
-		t.Fatalf("the shared credentials' context was changed")
-	}
+	require.Nil(t, sharedCredentials.Context, "the shared credentials' context was changed")
 }
 
 type sentinelTransport struct{}
@@ -636,12 +632,8 @@ func TestApiClientsReusingConfigurationDoNotStackOAuthClients(t *testing.T) {
 	}
 
 	authTransport, ok := cfg.HTTPClient.Transport.(*oauth2.Transport)
-	if !ok {
-		t.Fatalf("expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
-	}
-	if authTransport.Base != base {
-		t.Fatalf("the OAuth transport wraps %T instead of the original transport", authTransport.Base)
-	}
+	require.True(t, ok, "expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
+	require.Equal(t, base, authTransport.Base, "the OAuth transport wraps %T instead of the original transport", authTransport.Base)
 }
 
 func TestApiClientUsesReplacedTelemetryConfiguration(t *testing.T) {
@@ -653,12 +645,8 @@ func TestApiClientUsesReplacedTelemetryConfiguration(t *testing.T) {
 	client.GetConfig().Telemetry = replaced
 
 	m, ok := client.metrics().(*telemetry.Metrics)
-	if !ok {
-		t.Fatalf("unexpected metrics type %T", client.metrics())
-	}
-	if m.Configuration != replaced.Metrics {
-		t.Fatalf("metrics still use the telemetry configuration from construction time")
-	}
+	require.True(t, ok, "unexpected metrics type %T", client.metrics())
+	require.Same(t, replaced.Metrics, m.Configuration, "metrics still use the telemetry configuration from construction time")
 }
 
 func TestApiClientsReusingConfigurationKeepHTTPClientSettings(t *testing.T) {
@@ -683,16 +671,10 @@ func TestApiClientsReusingConfigurationKeepHTTPClientSettings(t *testing.T) {
 	cfg.HTTPClient.Timeout = 2 * time.Second
 	_ = NewAPIClient(&cfg)
 
-	if cfg.HTTPClient.Timeout != 2*time.Second {
-		t.Fatalf("the timeout set after the first client was lost, got %v", cfg.HTTPClient.Timeout)
-	}
+	require.Equal(t, 2*time.Second, cfg.HTTPClient.Timeout, "the timeout set after the first client was lost")
 	authTransport, ok := cfg.HTTPClient.Transport.(*oauth2.Transport)
-	if !ok {
-		t.Fatalf("expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
-	}
-	if authTransport.Base != base {
-		t.Fatalf("the OAuth transport wraps %T instead of the original transport", authTransport.Base)
-	}
+	require.True(t, ok, "expected an OAuth transport, got %T", cfg.HTTPClient.Transport)
+	require.Equal(t, base, authTransport.Base, "the OAuth transport wraps %T instead of the original transport", authTransport.Base)
 }
 
 func TestApiClientUsesDefaultTelemetryWhenConfigurationIsRemoved(t *testing.T) {
@@ -705,15 +687,10 @@ func TestApiClientUsesDefaultTelemetryWhenConfigurationIsRemoved(t *testing.T) {
 	client.GetConfig().Telemetry = nil
 
 	m, ok := client.metrics().(*telemetry.Metrics)
-	if !ok {
-		t.Fatalf("unexpected metrics type %T", client.metrics())
-	}
-	if m.Configuration == nil || m.Configuration.METRIC_HISTOGRAM_REQUEST_DURATION == nil {
-		t.Fatalf("metrics still use the empty configuration after it was removed")
-	}
-	if client.metrics() != m {
-		t.Fatalf("a new telemetry instance was created on every call")
-	}
+	require.True(t, ok, "unexpected metrics type %T", client.metrics())
+	require.NotNil(t, m.Configuration, "metrics still use the empty configuration after it was removed")
+	require.NotNil(t, m.Configuration.METRIC_HISTOGRAM_REQUEST_DURATION, "metrics still use the empty configuration after it was removed")
+	require.Same(t, m, client.metrics(), "a new telemetry instance was created on every call")
 }
 
 func TestApiClientCopiesShareTelemetry(t *testing.T) {
@@ -722,7 +699,5 @@ func TestApiClientCopiesShareTelemetry(t *testing.T) {
 	client := NewAPIClient(&Configuration{ApiUrl: "http://localhost:8080"})
 	clientCopy := *client
 
-	if clientCopy.metrics() != client.metrics() {
-		t.Fatalf("a copy of the client doesn't use the client's telemetry")
-	}
+	require.Same(t, client.metrics(), clientCopy.metrics(), "a copy of the client doesn't use the client's telemetry")
 }
