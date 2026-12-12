@@ -3803,6 +3803,146 @@ func TestOpenFgaClient(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("BatchCheckNonPositiveOptionValues", func(t *testing.T) {
+		fgaClient, err := NewSdkClient(&ClientConfiguration{
+			ApiUrl:  "https://api.fga.example",
+			StoreId: "01GXSB9YR785C4FYS3C0RTG7B2",
+		})
+		if err != nil {
+			t.Fatalf("%v", err)
+		}
+
+		checks := []ClientBatchCheckItem{
+			{
+				User:          "user:81684243-9356-4421-8fbf-a4f8d36aa31b",
+				Relation:      "viewer",
+				Object:        "document:roadmap",
+				CorrelationId: "test1",
+			},
+			{
+				User:          "user:81684243-9356-4421-8fbf-a4f8d36aa31b",
+				Relation:      "admin",
+				Object:        "document:roadmap",
+				CorrelationId: "test2",
+			},
+		}
+
+		registerBatchCheck := func() {
+			result := map[string]openfga.BatchCheckSingleResult{
+				"test1": {Allowed: openfga.PtrBool(true)},
+				"test2": {Allowed: openfga.PtrBool(false)},
+			}
+			httpmock.RegisterResponder(http.MethodPost,
+				fmt.Sprintf("%s/stores/%s/batch-check", fgaClient.GetConfig().ApiUrl, "01GXSB9YR785C4FYS3C0RTG7B2"),
+				func(req *http.Request) (*http.Response, error) {
+					return httpmock.NewJsonResponse(http.StatusOK, openfga.BatchCheckResponse{Result: &result})
+				},
+			)
+		}
+
+		registerCheck := func() {
+			httpmock.RegisterResponder(http.MethodPost,
+				fmt.Sprintf("%s/stores/%s/check", fgaClient.GetConfig().ApiUrl, "01GXSB9YR785C4FYS3C0RTG7B2"),
+				func(req *http.Request) (*http.Response, error) {
+					return httpmock.NewJsonResponse(http.StatusOK, openfga.CheckResponse{Allowed: openfga.PtrBool(true)})
+				},
+			)
+		}
+
+		// MaxBatchSize sizes the chunks the server-side BatchCheck is split into.
+		for _, maxBatchSize := range []int32{0, -1} {
+			t.Run(fmt.Sprintf("BatchCheck MaxBatchSize %d", maxBatchSize), func(t *testing.T) {
+				httpmock.Activate()
+				defer httpmock.DeactivateAndReset()
+				registerBatchCheck()
+
+				got, err := fgaClient.BatchCheck(context.Background()).
+					Body(ClientBatchCheckRequest{Checks: checks}).
+					Options(BatchCheckOptions{MaxBatchSize: openfga.PtrInt32(maxBatchSize)}).
+					Execute()
+				if err != nil {
+					t.Fatalf("BatchCheck with MaxBatchSize %d: %v", maxBatchSize, err)
+				}
+				if len(got.GetResult()) != len(checks) {
+					t.Errorf("BatchCheck returned %d results, want %d", len(got.GetResult()), len(checks))
+				}
+				if httpmock.GetTotalCallCount() != 1 {
+					t.Errorf("BatchCheck made %d calls to /batch-check, want 1", httpmock.GetTotalCallCount())
+				}
+			})
+		}
+
+		// MaxParallelRequests caps the worker pool the chunks are sent on.
+		for _, maxParallelRequests := range []int32{0, -1} {
+			t.Run(fmt.Sprintf("BatchCheck MaxParallelRequests %d", maxParallelRequests), func(t *testing.T) {
+				httpmock.Activate()
+				defer httpmock.DeactivateAndReset()
+				registerBatchCheck()
+
+				got, err := fgaClient.BatchCheck(context.Background()).
+					Body(ClientBatchCheckRequest{Checks: checks}).
+					Options(BatchCheckOptions{MaxParallelRequests: openfga.PtrInt32(maxParallelRequests)}).
+					Execute()
+				if err != nil {
+					t.Fatalf("BatchCheck with MaxParallelRequests %d: %v", maxParallelRequests, err)
+				}
+				if len(got.GetResult()) != len(checks) {
+					t.Errorf("BatchCheck returned %d results, want %d", len(got.GetResult()), len(checks))
+				}
+			})
+		}
+
+		// The client-side batch check shares the same pool helper.
+		for _, maxParallelRequests := range []int32{0, -1} {
+			t.Run(fmt.Sprintf("ClientBatchCheck MaxParallelRequests %d", maxParallelRequests), func(t *testing.T) {
+				httpmock.Activate()
+				defer httpmock.DeactivateAndReset()
+				registerCheck()
+
+				got, err := fgaClient.ClientBatchCheck(context.Background()).
+					Body(ClientBatchCheckClientBody{
+						{User: checks[0].User, Relation: checks[0].Relation, Object: checks[0].Object},
+						{User: checks[1].User, Relation: checks[1].Relation, Object: checks[1].Object},
+					}).
+					Options(ClientBatchCheckClientOptions{MaxParallelRequests: openfga.PtrInt32(maxParallelRequests)}).
+					Execute()
+				if err != nil {
+					t.Fatalf("ClientBatchCheck with MaxParallelRequests %d: %v", maxParallelRequests, err)
+				}
+				if len(*got) != len(checks) {
+					t.Errorf("ClientBatchCheck returned %d responses, want %d", len(*got), len(checks))
+				}
+				for index, response := range *got {
+					if response.Error != nil {
+						t.Errorf("ClientBatchCheck response %d: %v", index, response.Error)
+					}
+				}
+			})
+		}
+
+		// ListRelations forwards the option into the client-side batch check.
+		t.Run("ListRelations MaxParallelRequests 0", func(t *testing.T) {
+			httpmock.Activate()
+			defer httpmock.DeactivateAndReset()
+			registerCheck()
+
+			got, err := fgaClient.ListRelations(context.Background()).
+				Body(ClientListRelationsRequest{
+					User:      "user:81684243-9356-4421-8fbf-a4f8d36aa31b",
+					Object:    "document:roadmap",
+					Relations: []string{"viewer", "admin"},
+				}).
+				Options(ClientListRelationsOptions{MaxParallelRequests: openfga.PtrInt32(0)}).
+				Execute()
+			if err != nil {
+				t.Fatalf("ListRelations with MaxParallelRequests 0: %v", err)
+			}
+			if len(got.Relations) != 2 {
+				t.Errorf("ListRelations returned %d relations, want 2", len(got.Relations))
+			}
+		})
+	})
 }
 
 func TestOpenFgaClientWriteClientWriteConflictOptions(t *testing.T) {
