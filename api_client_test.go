@@ -9,10 +9,12 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/jarcoal/httpmock"
 	"github.com/openfga/go-sdk/credentials"
@@ -558,11 +560,13 @@ func TestHandleAPIErrorKeepsTheModelDecodeError(t *testing.T) {
 }
 
 func TestApiClientsDoNotGrowTheTelemetryRegistry(t *testing.T) {
-	// Not parallel: it reads the process-wide telemetry registry, which parallel tests could write to.
+	t.Parallel()
+
 	transport := httpmock.NewMockTransport()
 	transport.RegisterResponder(http.MethodGet, constants.TestApiUrl+"/stores",
 		httpmock.NewStringResponder(http.StatusOK, `{"stores":[],"continuation_token":""}`).HeaderSet(http.Header{"Content-Type": {"application/json"}}))
 
+	var released []weak.Pointer[telemetry.Configuration]
 	for range 20 {
 		cfg := Configuration{
 			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
@@ -572,12 +576,19 @@ func TestApiClientsDoNotGrowTheTelemetryRegistry(t *testing.T) {
 
 		_, _, err := client.OpenFgaApi.ListStores(context.Background()).Execute()
 		require.NoError(t, err, "ListStores failed")
-
-		// Each client records its metrics with its own telemetry instance, so creating clients
-		// doesn't leave entries behind in the registry.
-		_, registered := telemetry.TelemetryInstances[cfg.Telemetry]
-		require.False(t, registered, "the client's telemetry configuration was added to the process-wide registry")
+		released = append(released, weak.Make(cfg.Telemetry))
 	}
+
+	// A goroutine from a finished request can hold it briefly, so give the GC a few tries.
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		for _, p := range released {
+			if p.Value() != nil {
+				return false
+			}
+		}
+		return true
+	}, time.Second, 10*time.Millisecond, "a dropped client's telemetry is still reachable")
 }
 
 func TestApiClientsDoNotChangeSharedCredentials(t *testing.T) {
