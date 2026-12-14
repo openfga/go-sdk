@@ -269,7 +269,7 @@ Some client methods add headers that identify them, so the server side can group
 - `X-OpenFGA-Client-Method`: the name of the client method, sent by `ReadLatestAuthorizationModel`, `WriteTuples`, `DeleteTuples`, `ClientBatchCheck`, `ListRelations`, and `Write` with transactions disabled.
 - `X-OpenFGA-Client-Bulk-Request-Id`: a random ID shared by all the requests of one call, sent by the methods that make several requests: `ClientBatchCheck`, `BatchCheck`, `ListRelations`, and `Write`, `WriteTuples` and `DeleteTuples` with transactions disabled.
 
-A value for either header passed in `RequestOptions.Headers` is sent instead.
+A value for either header passed in `RequestOptions.Headers` is sent instead. An empty value there counts as unset when `DefaultHeaders` has the same header, so the default value is sent.
 
 
 ### Get your Store ID

@@ -199,6 +199,26 @@ func TestClientMethodHeaders(t *testing.T) {
 		assert.Equal(t, "DeleteTuples", requests[0].Get(clientMethodHeader))
 	})
 
+	t.Run("WriteTuplesWithTransactionsDisabled", func(t *testing.T) {
+		t.Parallel()
+		client, recorder := newRecordingClient(t, `{}`)
+
+		_, err := client.WriteTuples(context.Background()).Body(fgaSdkClient.ClientWriteTuplesBody{
+			{User: "user:anne", Relation: "viewer", Object: "document:1"},
+			{User: "user:anne", Relation: "viewer", Object: "document:2"},
+		}).Options(fgaSdkClient.ClientWriteOptions{
+			Transaction: &fgaSdkClient.TransactionOptions{Disable: true, MaxPerChunk: 1},
+		}).Execute()
+		require.NoError(t, err)
+
+		requests := recorder.all()
+		require.Len(t, requests, 2)
+		for _, headers := range requests {
+			assert.Equal(t, "WriteTuples", headers.Get(clientMethodHeader))
+		}
+		assertSharedBulkRequestId(t, requests)
+	})
+
 	t.Run("ReadLatestAuthorizationModel", func(t *testing.T) {
 		t.Parallel()
 		client, recorder := newRecordingClient(t, `{"authorization_models":[]}`)
