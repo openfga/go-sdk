@@ -3,11 +3,11 @@ package client_test
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"sync"
 	"testing"
 
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -21,7 +21,7 @@ const (
 
 var uuidV4Pattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
-// headerRecorder serves responseBody to every request and records each request's headers.
+// headerRecorder records the headers of each request the client sends.
 type headerRecorder struct {
 	mu       sync.Mutex
 	requests []http.Header
@@ -33,25 +33,27 @@ func (r *headerRecorder) all() []http.Header {
 	return append([]http.Header(nil), r.requests...)
 }
 
+// newRecordingClient returns a client whose requests all get responseBody back from
+// an isolated mock transport, and the recorder that sees them.
 func newRecordingClient(t *testing.T, responseBody string) (*fgaSdkClient.OpenFgaClient, *headerRecorder) {
 	t.Helper()
 
 	recorder := &headerRecorder{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	transport := httpmock.NewMockTransport()
+	transport.RegisterNoResponder(func(req *http.Request) (*http.Response, error) {
 		recorder.mu.Lock()
 		recorder.requests = append(recorder.requests, req.Header.Clone())
 		recorder.mu.Unlock()
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(responseBody))
-	}))
-	t.Cleanup(server.Close)
+		resp := httpmock.NewStringResponse(http.StatusOK, responseBody)
+		resp.Header.Set("Content-Type", "application/json")
+		return resp, nil
+	})
 
 	client, err := fgaSdkClient.NewSdkClient(&fgaSdkClient.ClientConfiguration{
-		ApiUrl:     server.URL,
+		ApiUrl:     "https://api.fga.example",
 		StoreId:    "01H0H015178Y2V4CX10C2KGHF4",
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{Transport: transport},
 	})
 	require.NoError(t, err)
 
@@ -74,163 +76,153 @@ func assertSharedBulkRequestId(t *testing.T, requests []http.Header) string {
 func TestClientMethodHeaders(t *testing.T) {
 	t.Parallel()
 
-	t.Run("ClientBatchCheck", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{"allowed":true}`)
-
-		_, err := client.ClientBatchCheck(context.Background()).Body(fgaSdkClient.ClientBatchCheckClientBody{
-			{User: "user:anne", Relation: "viewer", Object: "document:1"},
-			{User: "user:anne", Relation: "viewer", Object: "document:2"},
-			{User: "user:anne", Relation: "viewer", Object: "document:3"},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 3)
-		for _, headers := range requests {
-			assert.Equal(t, "ClientBatchCheck", headers.Get(clientMethodHeader))
-		}
-		assertSharedBulkRequestId(t, requests)
-	})
-
-	t.Run("ListRelations", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{"allowed":true}`)
-
-		_, err := client.ListRelations(context.Background()).Body(fgaSdkClient.ClientListRelationsRequest{
-			User:      "user:anne",
-			Object:    "document:1",
-			Relations: []string{"viewer", "editor"},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 2)
-		for _, headers := range requests {
-			assert.Equal(t, "ListRelations", headers.Get(clientMethodHeader))
-		}
-		assertSharedBulkRequestId(t, requests)
-	})
-
-	t.Run("BatchCheck", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{"result":{}}`)
-
-		batchSize := int32(1)
-		_, err := client.BatchCheck(context.Background()).Body(fgaSdkClient.ClientBatchCheckRequest{
-			Checks: []fgaSdkClient.ClientBatchCheckItem{
-				{User: "user:anne", Relation: "viewer", Object: "document:1", CorrelationId: "1"},
-				{User: "user:anne", Relation: "viewer", Object: "document:2", CorrelationId: "2"},
+	ctx := context.Background()
+	noTransaction := fgaSdkClient.ClientWriteOptions{
+		Transaction: &fgaSdkClient.TransactionOptions{Disable: true, MaxPerChunk: 1},
+	}
+	tests := []struct {
+		name     string
+		response string
+		call     func(*fgaSdkClient.OpenFgaClient) error
+		// wantRequests is how many requests the call sends.
+		wantRequests int
+		// wantMethod is the client method header each request carries, empty for none.
+		wantMethod string
+		// wantBulkId is set when the requests share a bulk request ID, and unset when they carry none.
+		wantBulkId bool
+	}{
+		{
+			name:     "ClientBatchCheck",
+			response: `{"allowed":true}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.ClientBatchCheck(ctx).Body(fgaSdkClient.ClientBatchCheckClientBody{
+					{User: "user:anne", Relation: "viewer", Object: "document:1"},
+					{User: "user:anne", Relation: "viewer", Object: "document:2"},
+					{User: "user:anne", Relation: "viewer", Object: "document:3"},
+				}).Execute()
+				return err
 			},
-		}).Options(fgaSdkClient.BatchCheckOptions{MaxBatchSize: &batchSize}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 2)
-		for _, headers := range requests {
-			assert.Empty(t, headers.Get(clientMethodHeader))
-		}
-		assertSharedBulkRequestId(t, requests)
-	})
-
-	t.Run("WriteWithTransactionsDisabled", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{}`)
-
-		_, err := client.Write(context.Background()).Body(fgaSdkClient.ClientWriteRequest{
-			Writes: []fgaSdkClient.ClientTupleKey{
-				{User: "user:anne", Relation: "viewer", Object: "document:1"},
-				{User: "user:anne", Relation: "viewer", Object: "document:2"},
+			wantRequests: 3, wantMethod: "ClientBatchCheck", wantBulkId: true,
+		},
+		{
+			name:     "ListRelations",
+			response: `{"allowed":true}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.ListRelations(ctx).Body(fgaSdkClient.ClientListRelationsRequest{
+					User:      "user:anne",
+					Object:    "document:1",
+					Relations: []string{"viewer", "editor"},
+				}).Execute()
+				return err
 			},
-		}).Options(fgaSdkClient.ClientWriteOptions{
-			Transaction: &fgaSdkClient.TransactionOptions{Disable: true, MaxPerChunk: 1},
-		}).Execute()
-		require.NoError(t, err)
+			wantRequests: 2, wantMethod: "ListRelations", wantBulkId: true,
+		},
+		{
+			name:     "BatchCheck",
+			response: `{"result":{}}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				batchSize := int32(1)
+				_, err := c.BatchCheck(ctx).Body(fgaSdkClient.ClientBatchCheckRequest{
+					Checks: []fgaSdkClient.ClientBatchCheckItem{
+						{User: "user:anne", Relation: "viewer", Object: "document:1", CorrelationId: "1"},
+						{User: "user:anne", Relation: "viewer", Object: "document:2", CorrelationId: "2"},
+					},
+				}).Options(fgaSdkClient.BatchCheckOptions{MaxBatchSize: &batchSize}).Execute()
+				return err
+			},
+			wantRequests: 2, wantBulkId: true,
+		},
+		{
+			name:     "WriteWithTransactionsDisabled",
+			response: `{}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.Write(ctx).Body(fgaSdkClient.ClientWriteRequest{
+					Writes: []fgaSdkClient.ClientTupleKey{
+						{User: "user:anne", Relation: "viewer", Object: "document:1"},
+						{User: "user:anne", Relation: "viewer", Object: "document:2"},
+					},
+				}).Options(noTransaction).Execute()
+				return err
+			},
+			wantRequests: 2, wantMethod: "Write", wantBulkId: true,
+		},
+		{
+			name:     "WriteInTransaction",
+			response: `{}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.Write(ctx).Body(fgaSdkClient.ClientWriteRequest{
+					Writes: []fgaSdkClient.ClientTupleKey{{User: "user:anne", Relation: "viewer", Object: "document:1"}},
+				}).Execute()
+				return err
+			},
+			wantRequests: 1,
+		},
+		{
+			name:     "WriteTuples",
+			response: `{}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.WriteTuples(ctx).Body(fgaSdkClient.ClientWriteTuplesBody{
+					{User: "user:anne", Relation: "viewer", Object: "document:1"},
+				}).Execute()
+				return err
+			},
+			wantRequests: 1, wantMethod: "WriteTuples",
+		},
+		{
+			name:     "DeleteTuples",
+			response: `{}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.DeleteTuples(ctx).Body(fgaSdkClient.ClientDeleteTuplesBody{
+					{User: "user:anne", Relation: "viewer", Object: "document:1"},
+				}).Execute()
+				return err
+			},
+			wantRequests: 1, wantMethod: "DeleteTuples",
+		},
+		{
+			name:     "WriteTuplesWithTransactionsDisabled",
+			response: `{}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.WriteTuples(ctx).Body(fgaSdkClient.ClientWriteTuplesBody{
+					{User: "user:anne", Relation: "viewer", Object: "document:1"},
+					{User: "user:anne", Relation: "viewer", Object: "document:2"},
+				}).Options(noTransaction).Execute()
+				return err
+			},
+			wantRequests: 2, wantMethod: "WriteTuples", wantBulkId: true,
+		},
+		{
+			name:     "ReadLatestAuthorizationModel",
+			response: `{"authorization_models":[]}`,
+			call: func(c *fgaSdkClient.OpenFgaClient) error {
+				_, err := c.ReadLatestAuthorizationModel(ctx).Execute()
+				return err
+			},
+			wantRequests: 1, wantMethod: "ReadLatestAuthorizationModel",
+		},
+	}
 
-		requests := recorder.all()
-		require.Len(t, requests, 2)
-		for _, headers := range requests {
-			assert.Equal(t, "Write", headers.Get(clientMethodHeader))
-		}
-		assertSharedBulkRequestId(t, requests)
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client, recorder := newRecordingClient(t, tt.response)
 
-	t.Run("WriteInTransaction", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{}`)
+			require.NoError(t, tt.call(client))
 
-		_, err := client.Write(context.Background()).Body(fgaSdkClient.ClientWriteRequest{
-			Writes: []fgaSdkClient.ClientTupleKey{{User: "user:anne", Relation: "viewer", Object: "document:1"}},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 1)
-		assert.Empty(t, requests[0].Get(clientMethodHeader))
-		assert.Empty(t, requests[0].Get(clientBulkRequestIdHeader))
-	})
-
-	t.Run("WriteTuples", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{}`)
-
-		_, err := client.WriteTuples(context.Background()).Body(fgaSdkClient.ClientWriteTuplesBody{
-			{User: "user:anne", Relation: "viewer", Object: "document:1"},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 1)
-		assert.Equal(t, "WriteTuples", requests[0].Get(clientMethodHeader))
-		assert.Empty(t, requests[0].Get(clientBulkRequestIdHeader))
-	})
-
-	t.Run("DeleteTuples", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{}`)
-
-		_, err := client.DeleteTuples(context.Background()).Body(fgaSdkClient.ClientDeleteTuplesBody{
-			{User: "user:anne", Relation: "viewer", Object: "document:1"},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 1)
-		assert.Equal(t, "DeleteTuples", requests[0].Get(clientMethodHeader))
-	})
-
-	t.Run("WriteTuplesWithTransactionsDisabled", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{}`)
-
-		_, err := client.WriteTuples(context.Background()).Body(fgaSdkClient.ClientWriteTuplesBody{
-			{User: "user:anne", Relation: "viewer", Object: "document:1"},
-			{User: "user:anne", Relation: "viewer", Object: "document:2"},
-		}).Options(fgaSdkClient.ClientWriteOptions{
-			Transaction: &fgaSdkClient.TransactionOptions{Disable: true, MaxPerChunk: 1},
-		}).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 2)
-		for _, headers := range requests {
-			assert.Equal(t, "WriteTuples", headers.Get(clientMethodHeader))
-		}
-		assertSharedBulkRequestId(t, requests)
-	})
-
-	t.Run("ReadLatestAuthorizationModel", func(t *testing.T) {
-		t.Parallel()
-		client, recorder := newRecordingClient(t, `{"authorization_models":[]}`)
-
-		_, err := client.ReadLatestAuthorizationModel(context.Background()).Execute()
-		require.NoError(t, err)
-
-		requests := recorder.all()
-		require.Len(t, requests, 1)
-		assert.Equal(t, "ReadLatestAuthorizationModel", requests[0].Get(clientMethodHeader))
-		assert.Empty(t, requests[0].Get(clientBulkRequestIdHeader))
-	})
+			requests := recorder.all()
+			require.Len(t, requests, tt.wantRequests)
+			for _, headers := range requests {
+				assert.Equal(t, tt.wantMethod, headers.Get(clientMethodHeader))
+			}
+			if tt.wantBulkId {
+				assertSharedBulkRequestId(t, requests)
+			} else {
+				for _, headers := range requests {
+					assert.Empty(t, headers.Get(clientBulkRequestIdHeader))
+				}
+			}
+		})
+	}
 
 	t.Run("CallerHeadersAreKept", func(t *testing.T) {
 		t.Parallel()
