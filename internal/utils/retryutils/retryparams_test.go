@@ -40,16 +40,16 @@ func TestValidateMinWaitInMs(t *testing.T) {
 	t.Run("MinWaitInMs equal to 0", func(t *testing.T) {
 		params := RetryParams{MaxRetry: 2, MinWaitInMs: 0}
 		err := params.Validate()
-		if err == nil {
-			t.Fatalf("Expected error, got nil")
+		if err == nil || err.Error() != "minWaitInMs must be greater than 0" {
+			t.Fatalf("Expected the minWaitInMs error, got %v", err)
 		}
 	})
 
 	t.Run("MinWaitInMs less than 0", func(t *testing.T) {
 		params := RetryParams{MaxRetry: 2, MinWaitInMs: -1}
 		err := params.Validate()
-		if err == nil {
-			t.Fatalf("Expected error, got nil")
+		if err == nil || err.Error() != "minWaitInMs must be greater than 0" {
+			t.Fatalf("Expected the minWaitInMs error, got %v", err)
 		}
 	})
 }
