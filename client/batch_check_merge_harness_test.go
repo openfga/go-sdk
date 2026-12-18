@@ -92,6 +92,8 @@ type fakeFgaServer struct {
 	// modelStatus and modelBody answer model reads. A status of 0 is 200.
 	modelStatus int
 	modelBody   string
+	// modelRetryAfter, if set, is the Retry-After header of model reads.
+	modelRetryAfter string
 	// modelGate, if set, holds every model read until it's closed.
 	modelGate chan struct{}
 	// modelBodyCut, if set, cuts the model read's body short, so reading it fails.
@@ -141,10 +143,13 @@ func (f *fakeFgaServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/authorization-models/"):
 		f.mu.Lock()
 		f.modelReads = append(f.modelReads, request)
-		gate, status, responseBody, bodyCut := f.modelGate, f.modelStatus, f.modelBody, f.modelBodyCut
+		gate, status, responseBody, bodyCut, retryAfter := f.modelGate, f.modelStatus, f.modelBody, f.modelBodyCut, f.modelRetryAfter
 		f.mu.Unlock()
 		if gate != nil {
 			<-gate
+		}
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
 		}
 		if bodyCut {
 			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)+100))

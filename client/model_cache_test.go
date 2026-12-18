@@ -19,6 +19,33 @@ var (
 	testReadKey  = modelReadKey{modelCacheKey: testModelKey}
 )
 
+// rememberFor is a failure policy that remembers every failed read for ttl.
+func rememberFor(ttl time.Duration) func(error) time.Duration {
+	return func(error) time.Duration { return ttl }
+}
+
+// testClock is a clock that only moves when a test moves it.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
 // testModelReader counts reads. If release is set, a read waits for it (or for its
 // context to end). If started is set, a read sends its context there first.
 type testModelReader struct {
@@ -64,7 +91,7 @@ func TestModelCache_ParallelLookupsShareOneRead(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		const callers = 50
-		cache := newModelCache[string](modelCacheSize)
+		cache := newModelCache[string](modelCacheSize, rememberFor(0))
 		reader := &testModelReader{release: make(chan struct{}), value: "aliases"}
 
 		results := make([]<-chan lookupResult, callers)
@@ -96,7 +123,7 @@ func TestModelCache_EveryWaiterGetsTheError(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		readErr := errors.New("read failed")
-		cache := newModelCache[string](modelCacheSize)
+		cache := newModelCache[string](modelCacheSize, rememberFor(0))
 		reader := &testModelReader{release: make(chan struct{}), err: readErr}
 
 		first := lookupAsync(context.Background(), cache, testReadKey, reader.read)
@@ -113,10 +140,44 @@ func TestModelCache_EveryWaiterGetsTheError(t *testing.T) {
 	})
 }
 
-func TestModelCache_FailuresAreNotCached(t *testing.T) {
+func TestModelCache_RemembersAFailureForItsTTL(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	readErr := errors.New("429")
+	cache := newModelCache[string](modelCacheSize, rememberFor(time.Second))
+	clock := newTestClock()
+	cache.now = clock.Now
+	failing := &testModelReader{err: readErr}
+
+	for range 2 {
+		_, hit, err := cache.lookup(context.Background(), testReadKey, failing.read)
+		assert.ErrorIs(t, err, readErr)
+		assert.False(t, hit)
+	}
+	clock.Advance(time.Second - time.Nanosecond)
+	_, _, err := cache.lookup(context.Background(), testReadKey, failing.read)
+	assert.ErrorIs(t, err, readErr)
+	assert.Equal(t, int32(1), failing.calls.Load(), "no read while the failure is remembered")
+
+	// Other credentials don't share the failure.
+	otherKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer other"}
+	other := &testModelReader{err: errors.New("other")}
+	_, _, err = cache.lookup(context.Background(), otherKey, other.read)
+	assert.EqualError(t, err, "other")
+
+	clock.Advance(time.Nanosecond)
+	working := &testModelReader{value: "aliases"}
+	value, hit, err := cache.lookup(context.Background(), testReadKey, working.read)
+	require.NoError(t, err)
+	assert.False(t, hit)
+	assert.Equal(t, "aliases", value)
+	assert.Equal(t, int32(1), working.calls.Load())
+}
+
+func TestModelCache_DoesNotRememberAFailureWithoutATTL(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	failing := &testModelReader{err: errors.New("401")}
 
 	_, hit, err := cache.lookup(context.Background(), testReadKey, failing.read)
@@ -129,6 +190,23 @@ func TestModelCache_FailuresAreNotCached(t *testing.T) {
 	assert.False(t, hit)
 	assert.Equal(t, "aliases", value)
 	assert.Equal(t, int32(1), working.calls.Load())
+	assert.Empty(t, cache.failures)
+}
+
+func TestModelCache_DropsExpiredFailures(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize, rememberFor(time.Second))
+	clock := newTestClock()
+	cache.now = clock.Now
+	otherKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer other"}
+
+	_, _, _ = cache.lookup(context.Background(), testReadKey, (&testModelReader{err: errors.New("first")}).read)
+	clock.Advance(time.Second)
+	_, _, _ = cache.lookup(context.Background(), otherKey, (&testModelReader{err: errors.New("second")}).read)
+
+	assert.Len(t, cache.failures, 1)
+	assert.Contains(t, cache.failures, otherKey)
 }
 
 // waitForNoRead returns once no read of key is registered, or fails the test after 10
@@ -153,7 +231,7 @@ func waitForNoRead[V any](t *testing.T, cache *modelCache[V], key modelReadKey) 
 func TestModelCache_ACallThatLeavesDoesNotStopTheRead(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	reader := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "aliases"}
 	type traceKey struct{}
 
@@ -186,7 +264,7 @@ func TestModelCache_TheReadTimesOut(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		cache := newModelCache[string](modelCacheSize)
+		cache := newModelCache[string](modelCacheSize, rememberFor(0))
 		reader := &testModelReader{release: make(chan struct{})} // never released
 		start := time.Now()
 
@@ -200,7 +278,7 @@ func TestModelCache_TheReadTimesOut(t *testing.T) {
 func TestModelCache_OneReadPerKeyWhileCallsGiveUp(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	reader := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "aliases"}
 
 	for i := range 5 {
@@ -224,7 +302,7 @@ func TestModelCache_OneReadPerKeyWhileCallsGiveUp(t *testing.T) {
 func TestModelCache_CallsWithAnotherAuthorizationReadOnTheirOwn(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	badKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer bad"}
 	goodKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer good"}
 	bad := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "late"}
@@ -256,7 +334,7 @@ func TestModelCache_CallsWithAnotherAuthorizationReadOnTheirOwn(t *testing.T) {
 func TestModelCache_DoesNotReadForACancelledContext(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	reader := &testModelReader{value: "aliases"}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -270,7 +348,7 @@ func TestModelCache_DoesNotReadForACancelledContext(t *testing.T) {
 func TestModelCache_CachedValueIgnoresCancelledContext(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	reader := &testModelReader{value: "aliases"}
 	_, _, err := cache.lookup(context.Background(), testReadKey, reader.read)
 	require.NoError(t, err)
@@ -286,7 +364,7 @@ func TestModelCache_CachedValueIgnoresCancelledContext(t *testing.T) {
 func TestModelCache_ReadPanicIsAnError(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	panicking := func(context.Context) (string, error) { panic("bad model") }
 
 	_, hit, err := cache.lookup(context.Background(), testReadKey, panicking)
@@ -304,7 +382,7 @@ func TestModelCache_ReadPanicIsAnError(t *testing.T) {
 func TestModelCache_EvictsLeastRecentlyUsed(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](2)
+	cache := newModelCache[string](2, rememberFor(0))
 	reads := map[string]int{}
 	var mu sync.Mutex
 	lookup := func(modelId string) bool {
@@ -338,7 +416,7 @@ func TestModelCache_EvictsLeastRecentlyUsed(t *testing.T) {
 func TestModelCache_DefaultSizeIs32(t *testing.T) {
 	t.Parallel()
 
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	reader := &testModelReader{value: "aliases"}
 	keyFor := func(modelId string) modelReadKey {
 		return modelReadKey{modelCacheKey: modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: modelId}}
@@ -363,7 +441,7 @@ func TestModelCache_KeysOnStoreAndModel(t *testing.T) {
 		modelA = "01GXSA8YR785C4FYS3C0RTG7B1"
 		modelB = "01GXSA8YR785C4FYS3C0RTG7B4"
 	)
-	cache := newModelCache[string](modelCacheSize)
+	cache := newModelCache[string](modelCacheSize, rememberFor(0))
 	keys := []modelReadKey{
 		{modelCacheKey: modelCacheKey{storeId: storeA, authorizationModelId: modelA}},
 		{modelCacheKey: modelCacheKey{storeId: storeB, authorizationModelId: modelA}}, // two stores, same model ID

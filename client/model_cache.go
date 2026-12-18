@@ -31,14 +31,17 @@ type modelReadKey struct {
 // model a client reads. A model never changes once it's written, so nothing goes stale.
 // The least recently used model is dropped first.
 //
-// Only successful reads are kept. Calls with the same read key share one read, which goes on
-// even if they all stop waiting.
+// Calls with the same read key share one read, which goes on even if they all stop waiting.
+// A failed read is remembered for failureTTL(err), and calls get its error meanwhile.
 type modelCache[V any] struct {
-	mu       sync.Mutex
-	capacity int
-	order    *list.List // of *modelCacheEntry[V], most recently used first
-	entries  map[modelCacheKey]*list.Element
-	reads    map[modelReadKey]*modelRead[V]
+	mu         sync.Mutex
+	capacity   int
+	order      *list.List // of *modelCacheEntry[V], most recently used first
+	entries    map[modelCacheKey]*list.Element
+	reads      map[modelReadKey]*modelRead[V]
+	failures   map[modelReadKey]modelReadFailure
+	failureTTL func(error) time.Duration
+	now        func() time.Time
 }
 
 type modelCacheEntry[V any] struct {
@@ -53,15 +56,26 @@ type modelRead[V any] struct {
 	err   error
 }
 
+// modelReadFailure is a failed read that calls get, without reading, until it expires.
+type modelReadFailure struct {
+	err     error
+	expires time.Time
+}
+
 // modelReader reads a model and returns what the cache keeps for it.
 type modelReader[V any] func(ctx _context.Context) (V, error)
 
-func newModelCache[V any](capacity int) *modelCache[V] {
+// newModelCache returns a cache of up to capacity models. failureTTL says how long to
+// remember a failed read; 0 doesn't remember it.
+func newModelCache[V any](capacity int, failureTTL func(error) time.Duration) *modelCache[V] {
 	return &modelCache[V]{
-		capacity: capacity,
-		order:    list.New(),
-		entries:  make(map[modelCacheKey]*list.Element),
-		reads:    make(map[modelReadKey]*modelRead[V]),
+		capacity:   capacity,
+		order:      list.New(),
+		entries:    make(map[modelCacheKey]*list.Element),
+		reads:      make(map[modelReadKey]*modelRead[V]),
+		failures:   make(map[modelReadKey]modelReadFailure),
+		failureTTL: failureTTL,
+		now:        time.Now,
 	}
 }
 
@@ -79,6 +93,10 @@ func (c *modelCache[V]) lookup(ctx _context.Context, key modelReadKey, read mode
 	if value, ok := c.cachedLocked(key.modelCacheKey); ok {
 		c.mu.Unlock()
 		return value, true, nil
+	}
+	if failure, ok := c.failures[key]; ok && c.now().Before(failure.expires) {
+		c.mu.Unlock()
+		return value, false, failure.err
 	}
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
@@ -129,6 +147,8 @@ func (c *modelCache[V]) run(ctx _context.Context, key modelReadKey, pending *mod
 	delete(c.reads, key)
 	if err == nil {
 		c.storeLocked(key.modelCacheKey, value)
+	} else if ttl := c.failureTTL(err); ttl > 0 {
+		c.rememberFailureLocked(key, err, ttl)
 	}
 	pending.value, pending.err = value, err
 	close(pending.done)
@@ -158,4 +178,15 @@ func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
 		c.order.Remove(oldest)
 		delete(c.entries, oldest.Value.(*modelCacheEntry[V]).key)
 	}
+}
+
+// rememberFailureLocked keeps a failed read for ttl, and drops the failures that expired.
+func (c *modelCache[V]) rememberFailureLocked(key modelReadKey, err error, ttl time.Duration) {
+	now := c.now()
+	for other, failure := range c.failures {
+		if !now.Before(failure.expires) {
+			delete(c.failures, other)
+		}
+	}
+	c.failures[key] = modelReadFailure{err: err, expires: now.Add(ttl)}
 }

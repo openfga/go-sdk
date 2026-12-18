@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 
@@ -27,6 +28,13 @@ var correlationIdPattern = regexp.MustCompile(`^[\w\d-]{1,36}$`)
 // modelReadRetryParams reads the model once: a failed read either fails the call or sends
 // the checks unmerged right away.
 var modelReadRetryParams = fgaSdk.RetryParams{MaxRetry: 0}
+
+// How long calls skip the model read after one failed without failing the call: the
+// response's Retry-After, capped at maxModelReadFailureTTL, or else modelReadFailureTTL.
+const (
+	modelReadFailureTTL    = time.Second
+	maxModelReadFailureTTL = 60 * time.Second
+)
 
 func mergeEquivalentChecksEnabled(options *BatchCheckOptions) bool {
 	return options.MergeEquivalentChecks != nil && *options.MergeEquivalentChecks
@@ -206,6 +214,19 @@ func modelReadFailsCall(response *fgaSdk.APIExecutorResponse, err error) bool {
 	var validationErr fgaSdk.FgaApiValidationError
 	return errors.As(err, &notFoundErr) && notFoundErr.ResponseCode() == fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND ||
 		errors.As(err, &validationErr) && validationErr.ResponseCode() == fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND
+}
+
+// failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
+// the call, else its Retry-After, capped, or modelReadFailureTTL.
+func failedModelReadTTL(err error) time.Duration {
+	if errors.As(err, &failedCall{}) {
+		return 0
+	}
+	var retryAfter interface{ RetryAfterDurationInMs() int }
+	if errors.As(err, &retryAfter) && retryAfter.RetryAfterDurationInMs() > 0 {
+		return min(time.Duration(retryAfter.RetryAfterDurationInMs())*time.Millisecond, maxModelReadFailureTTL)
+	}
+	return modelReadFailureTTL
 }
 
 // newModelAliases works out the aliases of a model from its JSON form.

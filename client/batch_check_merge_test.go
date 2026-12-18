@@ -491,6 +491,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 	for _, tc := range fallbackCases {
 		t.Run(tc.name, func(t *testing.T) {
 			server, client := newFallbackServerAndClient(t, tc)
+			client.modelCache.now = newTestClock().Now // the failure stays remembered
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
@@ -499,9 +500,10 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 			second, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 			require.NoError(t, err)
 
-			// Each call reads again, and is sent unmerged.
+			// The second call doesn't read again while the failure is remembered. Both are
+			// sent unmerged.
 			if tc.transport == nil {
-				assert.Equal(t, 2, server.modelReadCount())
+				assert.Equal(t, 1, server.modelReadCount())
 			}
 			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), unmergedSent...), server.sentChecks(t))
 			for _, response := range []*fgaSdk.BatchCheckResponse{first, second} {
@@ -510,7 +512,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 
 			// One warning per failed read, with the store, model and status.
 			warnings := logs.warnings()
-			require.Len(t, warnings, 2)
+			require.Len(t, warnings, 1)
 			for _, warning := range warnings {
 				assert.Equal(t, "merge_equivalent_checks: couldn't read the authorization model. Sending checks unmerged.", warning["msg"])
 				assert.Equal(t, mergeStoreId, warning["store_id"])
@@ -579,6 +581,59 @@ func TestBatchCheckMerge_DoesNotRetryAModelReadThatFailsInTransit(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), reads.Load())
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
+}
+
+// While model reads fail with a 429 or 5xx, calls don't each read the model again.
+func TestBatchCheckMerge_RemembersAFailedModelReadForItsRetryAfter(t *testing.T) {
+	testCases := []struct {
+		name       string
+		status     int
+		retryAfter string
+		window     time.Duration
+	}{
+		{name: "429 with Retry-After", status: http.StatusTooManyRequests, retryAfter: "30", window: 30 * time.Second},
+		{name: "503 with Retry-After", status: http.StatusServiceUnavailable, retryAfter: "2", window: 2 * time.Second},
+		{name: "Retry-After over the cap", status: http.StatusTooManyRequests, retryAfter: "3600", window: maxModelReadFailureTTL},
+		{name: "no Retry-After", status: http.StatusInternalServerError, window: modelReadFailureTTL},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = tc.status
+			server.modelBody = `{"code":"internal_error","message":"busy"}`
+			server.modelRetryAfter = tc.retryAfter
+			client := newMergeTestClient(t, server.server.URL)
+			clock := newTestClock()
+			client.modelCache.now = clock.Now
+			logs := recordLogs(t)
+			meter := recordMetrics(t, client)
+
+			// One read for the first call, none for a call just before the window ends.
+			_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+			clock.Advance(tc.window - time.Millisecond)
+			_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, 1, server.modelReadCount())
+
+			// Once it ends, the next call reads again, and merges.
+			server.mu.Lock()
+			server.modelStatus = 0
+			server.modelBody = `{"authorization_model": ` + mergeTestModel + `}`
+			server.mu.Unlock()
+			clock.Advance(time.Millisecond)
+			_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, 2, server.modelReadCount())
+
+			assert.Equal(t, append(append(append([]sentCheck{}, unmergedSent...), unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
+			assert.Len(t, logs.warnings(), 1, "one warning per failed read")
+			fallback := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(tc.status)})}
+			assert.Equal(t, []counterAdd{fallback, fallback}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			miss := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT: "miss"})}
+			assert.Equal(t, []counterAdd{miss, miss, miss}, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP))
+		})
+	}
 }
 
 func isAllowed(result fgaSdk.BatchCheckSingleResult) bool {
@@ -1648,6 +1703,43 @@ func TestFailedCall_HasTheReadsMessage(t *testing.T) {
 	assert.EqualError(t, failedCall{err: readErr}, readErr.Error())
 }
 
+func TestFailedModelReadTTL(t *testing.T) {
+	t.Parallel()
+
+	apiError := func(status int, retryAfter string) error {
+		response := &http.Response{
+			StatusCode: status,
+			Header:     http.Header{},
+			Request:    &http.Request{Method: http.MethodGet, URL: &url.URL{Host: "fga.example"}},
+		}
+		if retryAfter != "" {
+			response.Header.Set("Retry-After", retryAfter)
+		}
+		if status == http.StatusTooManyRequests {
+			return fgaSdk.NewFgaApiRateLimitExceededError("ReadAuthorizationModel", nil, response, nil, mergeStoreId)
+		}
+		return fgaSdk.NewFgaApiInternalError("ReadAuthorizationModel", nil, response, nil, mergeStoreId)
+	}
+	testCases := []struct {
+		name string
+		err  error
+		want time.Duration
+	}{
+		{name: "fails the call", err: failedCall{err: fgaSdk.FgaApiAuthenticationError{}}, want: 0},
+		{name: "429 with Retry-After", err: apiError(http.StatusTooManyRequests, "30"), want: 30 * time.Second},
+		{name: "503 with Retry-After", err: fmt.Errorf("read: %w", apiError(http.StatusServiceUnavailable, "2")), want: 2 * time.Second},
+		{name: "Retry-After over the cap", err: apiError(http.StatusTooManyRequests, "3600"), want: maxModelReadFailureTTL},
+		{name: "429 without Retry-After", err: apiError(http.StatusTooManyRequests, ""), want: modelReadFailureTTL},
+		{name: "network error", err: errors.New("connection reset"), want: modelReadFailureTTL},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, failedModelReadTTL(tc.err))
+		})
+	}
+}
+
 func TestResolveChecks_RecoversFromAPanic(t *testing.T) {
 	t.Parallel()
 
@@ -1763,12 +1855,15 @@ func TestBatchCheckMerge_WorksWithACustomMetricsImplementation(t *testing.T) {
 	instance.Metrics = customMetrics{builtIn}
 	t.Cleanup(func() { instance.Metrics = builtIn })
 
-	// The first call falls back, the second merges.
+	// The first call falls back, the second merges once the failure is no longer remembered.
+	clock := newTestClock()
+	client.modelCache.now = clock.Now
 	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 	require.NoError(t, err)
 	server.mu.Lock()
 	server.modelStatus = 0
 	server.mu.Unlock()
+	clock.Advance(modelReadFailureTTL)
 	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 	require.NoError(t, err)
 
