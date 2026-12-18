@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -201,20 +202,87 @@ func TestModelCache_DoesNotRememberAFailureWithoutATTL(t *testing.T) {
 	assert.Empty(t, cache.failures)
 }
 
-func TestModelCache_DropsExpiredFailures(t *testing.T) {
+// failAs makes a lookup of key whose read fails, and returns the read's calls.
+func failAs(cache *modelCache[string], key modelReadKey) int32 {
+	reader := &testModelReader{err: errors.New("503")}
+	_, _, _, _ = cache.lookup(context.Background(), key, reader.read)
+	return reader.calls.Load()
+}
+
+func keyFor(user int) modelReadKey {
+	return modelReadKey{modelCacheKey: testModelKey, authorization: fmt.Sprintf("Bearer user-%d", user)}
+}
+
+func TestModelCache_ALookupDropsAnExpiredFailure(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize, rememberFor(time.Second))
 	clock := newTestClock()
 	cache.now = clock.Now
-	otherKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer other"}
-
-	_, _, _, _ = cache.lookup(context.Background(), testReadKey, (&testModelReader{err: errors.New("first")}).read)
+	failAs(cache, testReadKey)
 	clock.Advance(time.Second)
-	_, _, _, _ = cache.lookup(context.Background(), otherKey, (&testModelReader{err: errors.New("second")}).read)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _, err := cache.lookup(ctx, testReadKey, (&testModelReader{}).read)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, cache.failures)
+}
+
+// After an outage, a successful read drops its model's failures, whatever their headers.
+func TestModelCache_ASuccessfulReadDropsItsModelsFailures(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize, rememberFor(time.Second))
+	clock := newTestClock()
+	cache.now = clock.Now
+	for user := range 100 {
+		failAs(cache, keyFor(user))
+	}
+	otherModel := modelReadKey{modelCacheKey: modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: "other"}}
+	failAs(cache, otherModel)
+	clock.Advance(time.Hour)
+
+	for user := range 100 {
+		_, _, _, err := cache.lookup(context.Background(), keyFor(user), (&testModelReader{value: "aliases"}).read)
+		require.NoError(t, err)
+	}
 	assert.Len(t, cache.failures, 1)
-	assert.Contains(t, cache.failures, otherKey)
+	assert.Contains(t, cache.failures, otherModel)
+}
+
+func TestModelCache_CapsTheRememberedFailures(t *testing.T) {
+	t.Parallel()
+
+	cache := newModelCache[string](modelCacheSize, rememberFor(time.Second))
+	clock := newTestClock()
+	cache.now = clock.Now
+	for user := range maxModelReadFailures - 1 {
+		failAs(cache, keyFor(user))
+	}
+	clock.Advance(time.Second) // those have expired
+	late := keyFor(maxModelReadFailures)
+	failAs(cache, late)
+	require.Len(t, cache.failures, maxModelReadFailures)
+
+	// The map is full, so the expired failures are dropped to keep a new one.
+	extra := keyFor(maxModelReadFailures + 1)
+	failAs(cache, extra)
+	assert.Len(t, cache.failures, 2)
+	assert.Contains(t, cache.failures, late)
+	assert.Contains(t, cache.failures, extra)
+
+	// Full of failures that haven't expired, a new one isn't kept, so the next call reads.
+	for user := range maxModelReadFailures - 2 {
+		failAs(cache, keyFor(maxModelReadFailures+2+user))
+	}
+	require.Len(t, cache.failures, maxModelReadFailures)
+	overflow := keyFor(3 * maxModelReadFailures)
+	failAs(cache, overflow)
+	assert.Len(t, cache.failures, maxModelReadFailures)
+	assert.NotContains(t, cache.failures, overflow)
+	assert.Equal(t, int32(1), failAs(cache, overflow), "not remembered, so read again")
 }
 
 // waitForNoRead returns once no read of key is registered, or fails the test after 10

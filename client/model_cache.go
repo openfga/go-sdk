@@ -11,6 +11,9 @@ import (
 // modelCacheSize is how many models a client keeps. Apps rarely use more than a few.
 const modelCacheSize = 32
 
+// maxModelReadFailures caps how many failed reads a client remembers.
+const maxModelReadFailures = 1000
+
 // modelReadTimeout bounds a model read. Calls don't cancel it, so it needs a limit of its own.
 const modelReadTimeout = 10 * time.Second
 
@@ -95,9 +98,12 @@ func (c *modelCache[V]) lookup(ctx _context.Context, key modelReadKey, read mode
 		c.mu.Unlock()
 		return value, true, false, nil
 	}
-	if failure, ok := c.failures[key]; ok && c.now().Before(failure.expires) {
-		c.mu.Unlock()
-		return value, false, false, failure.err
+	if failure, ok := c.failures[key]; ok {
+		if c.now().Before(failure.expires) {
+			c.mu.Unlock()
+			return value, false, false, failure.err
+		}
+		delete(c.failures, key)
 	}
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
@@ -147,6 +153,7 @@ func (c *modelCache[V]) run(ctx _context.Context, key modelReadKey, pending *mod
 	defer c.mu.Unlock()
 	delete(c.reads, key)
 	if err == nil {
+		c.forgetFailuresLocked(key.modelCacheKey)
 		c.storeLocked(key.modelCacheKey, value)
 	} else if ttl := c.failureTTL(err); ttl > 0 {
 		c.rememberFailureLocked(key, err, ttl)
@@ -181,12 +188,28 @@ func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
 	}
 }
 
-// rememberFailureLocked keeps a failed read for ttl, and drops the failures that expired.
+// forgetFailuresLocked drops the model's failures, whatever their headers: the model is
+// cached now, so they don't apply.
+func (c *modelCache[V]) forgetFailuresLocked(key modelCacheKey) {
+	for other := range c.failures {
+		if other.modelCacheKey == key {
+			delete(c.failures, other)
+		}
+	}
+}
+
+// rememberFailureLocked keeps a failed read for ttl. If the map is full, it drops the failures
+// that expired first, and doesn't keep this one if it's still full.
 func (c *modelCache[V]) rememberFailureLocked(key modelReadKey, err error, ttl time.Duration) {
 	now := c.now()
-	for other, failure := range c.failures {
-		if !now.Before(failure.expires) {
-			delete(c.failures, other)
+	if len(c.failures) >= maxModelReadFailures {
+		for other, failure := range c.failures {
+			if !now.Before(failure.expires) {
+				delete(c.failures, other)
+			}
+		}
+		if len(c.failures) >= maxModelReadFailures {
+			return
 		}
 	}
 	c.failures[key] = modelReadFailure{err: err, expires: now.Add(ttl)}
