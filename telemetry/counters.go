@@ -27,7 +27,7 @@ var BatchCheckChecksRequested = &Counter{
 
 var BatchCheckChecksSent = &Counter{
 	Name:        METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT,
-	Description: "The total number of checks sent by BatchCheck with MergeEquivalentChecks on, counted when the FGA API answers each request, with results or an error. A request that gets no answer, like one that fails with a network error, isn't counted.",
+	Description: "The total number of checks sent by BatchCheck with MergeEquivalentChecks on, counted for each request whose last attempt got an HTTP response from the FGA API, with results or an error. A request whose last attempt got no response, like one that failed with a network error, isn't counted.",
 }
 
 var BatchCheckMergeFallback = &Counter{

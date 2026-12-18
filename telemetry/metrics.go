@@ -156,7 +156,7 @@ func (m *Metrics) BatchCheckChecksRequested(ctx context.Context, value int64, at
 }
 
 // BatchCheckChecksSent adds the number of checks a BatchCheck call with MergeEquivalentChecks on sent, counted
-// when the FGA API answers each request, with results or an error.
+// for each request whose last attempt got an HTTP response from the FGA API.
 func (m *Metrics) BatchCheckChecksSent(ctx context.Context, value int64, attrs map[*Attribute]string) (metric.Int64Counter, error) {
 	if m.Configuration != nil && m.Configuration.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT == nil {
 		return nil, nil

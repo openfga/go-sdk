@@ -56,7 +56,7 @@ func (client *OpenFgaClient) mergedBatchCheck(ctx _context.Context, storeId stri
 	}
 
 	results, answered, err := client.sendBatchChecks(ctx, storeId, &authorizationModelId, checksToSend(checks, groups), options)
-	// Only the checks the FGA API answered count as sent, also when another request failed.
+	// Checks count as sent if their request's last attempt got a response, even if another failed.
 	metrics.checksSent(ctx, answered)
 	if err != nil {
 		return nil, err
@@ -135,7 +135,7 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 		metrics.fallback(ctx, responseStatusCode(err))
 	}
 
-	// Counted before sending. The checks sent are counted once the FGA API answers them.
+	// Counted before sending. The checks sent are counted once their requests get a response.
 	metrics.checksRequested(ctx, len(checks))
 	return groups, nil
 }
@@ -480,8 +480,8 @@ func (m mergeMetrics) checksRequested(ctx _context.Context, requested int) {
 	_, _ = m.metrics.BatchCheckChecksRequested(ctx, int64(requested), m.attributes())
 }
 
-// checksSent records the checks in requests the FGA API answered, with results or an error.
-// A call none of whose requests got an answer records nothing.
+// checksSent records the checks of requests whose last attempt got an HTTP response from the
+// FGA API. A call none of whose requests got one records nothing.
 func (m mergeMetrics) checksSent(ctx _context.Context, answered int) {
 	if m.metrics == nil || answered == 0 {
 		return
