@@ -54,6 +54,15 @@ func TestValidateMinWaitInMs(t *testing.T) {
 	})
 }
 
+func TestValidateMinWaitInMsWithoutRetries(t *testing.T) {
+	for _, minWaitInMs := range []int{0, -1} {
+		params := RetryParams{MaxRetry: 0, MinWaitInMs: minWaitInMs}
+		if err := params.Validate(); err != nil {
+			t.Fatalf("MinWaitInMs %d with MaxRetry 0: expected no error, got %v", minWaitInMs, err)
+		}
+	}
+}
+
 func TestNewRetryParamsValidation(t *testing.T) {
 	t.Run("Nil input returns default", func(t *testing.T) {
 		got, err := NewRetryParams(nil)

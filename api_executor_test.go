@@ -801,6 +801,13 @@ func TestAPIExecutor_Execute_RequestRetryParams(t *testing.T) {
 			expectedAttempts: 1,
 		},
 		{
+			name:             "max_retry_0_needs_no_min_wait",
+			clientRetry:      &RetryParams{MaxRetry: 3, MinWaitInMs: 1},
+			requestRetry:     &RetryParams{MaxRetry: 0},
+			status:           http.StatusInternalServerError,
+			expectedAttempts: 1,
+		},
+		{
 			name:             "request_can_retry_more_than_client",
 			clientRetry:      &RetryParams{MaxRetry: 0, MinWaitInMs: 1},
 			requestRetry:     &RetryParams{MaxRetry: 2, MinWaitInMs: 1},
@@ -868,7 +875,7 @@ func TestAPIExecutor_Execute_InvalidRequestRetryParams(t *testing.T) {
 		name   string
 		params RetryParams
 	}{
-		{name: "min_wait_0", params: RetryParams{MaxRetry: 0, MinWaitInMs: 0}},
+		{name: "min_wait_0_with_retries", params: RetryParams{MaxRetry: 1, MinWaitInMs: 0}},
 		{name: "negative_max_retry", params: RetryParams{MaxRetry: -1, MinWaitInMs: 1}},
 		{name: "max_retry_too_high", params: RetryParams{MaxRetry: 100, MinWaitInMs: 1}},
 	}

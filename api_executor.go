@@ -142,9 +142,9 @@ func (b *APIExecutorRequestBuilder) WithHeaders(headers map[string]string) *APIE
 	return b
 }
 
-// WithRetryParams overrides the client's retry settings for this request.
-// For example, MaxRetry 0 sends the request once. If retryParams is nil, the client's settings apply.
-// Like the client's settings, MinWaitInMs must be greater than 0.
+// WithRetryParams overrides the client's retry settings for this request. If retryParams is nil,
+// the client's settings apply. &RetryParams{MaxRetry: 0} turns retries off: MinWaitInMs is only
+// needed when MaxRetry is greater than 0. It doesn't change retries of the token request.
 func (b *APIExecutorRequestBuilder) WithRetryParams(retryParams *RetryParams) *APIExecutorRequestBuilder {
 	if retryParams == nil {
 		b.request.RetryParams = nil

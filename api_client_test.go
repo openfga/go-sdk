@@ -227,6 +227,59 @@ func TestAPIExecutorTokenFailureMarkerKeepsOnlyTheLastAttempt(t *testing.T) {
 	}
 }
 
+// Not parallel, for the same reason as TestClientCredentialsEndToEndWithCustomClient.
+func TestAPIExecutorRequestRetryParamsKeepTheTokenRequestsRetries(t *testing.T) {
+	// The token request's first attempt gets a 500, which the token request retries.
+	var tokenRequests atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tokenRequests.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer issuer.Close()
+	var apiCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer api.Close()
+
+	configuration, err := NewConfiguration(Configuration{
+		ApiUrl: api.URL,
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "client-id",
+				ClientCredentialsClientSecret:   "client-secret",
+				ClientCredentialsApiTokenIssuer: issuer.URL,
+			},
+		},
+		HTTPClient:  &http.Client{Transport: &http.Transport{}},
+		RetryParams: &RetryParams{MaxRetry: 1, MinWaitInMs: 1},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create configuration: %v", err)
+	}
+
+	request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+		WithPathParameter("store_id", "01GXSB9YR785C4FYS3C0RTG7B2").
+		WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+		WithRetryParams(&RetryParams{MaxRetry: 0}).
+		Build()
+	_, err = NewAPIClient(configuration).GetAPIExecutor().Execute(context.Background(), request)
+
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if tokenRequests.Load() != 2 || apiCalls.Load() != 1 {
+		t.Errorf("token requests = %d, API calls = %d; want 2 and 1", tokenRequests.Load(), apiCalls.Load())
+	}
+}
+
 func issuerWithStatus(status int) func(t *testing.T) string {
 	return func(t *testing.T) string {
 		issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
