@@ -1,7 +1,7 @@
 .PHONY: help test test-integration lint fmt vet security check update-equivalent-checks-cases check-equivalent-checks-cases
 
 # openfga/language commit to copy the shared equivalent-checks cases from
-LANGUAGE_REF ?= 0ca593132e4c7a17dcaa90127b19525523bfe832
+LANGUAGE_REF ?= 7d4e8f57497213c2a06783dcb494531a5545d680
 EQUIVALENT_CHECKS_CASES_URL = https://raw.githubusercontent.com/openfga/language/$(LANGUAGE_REF)/tests/data/equivalent-checks-cases.json
 EQUIVALENT_CHECKS_CASES = client/testdata/equivalent-checks-cases.json
 
