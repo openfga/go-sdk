@@ -14,7 +14,6 @@ import (
 	"github.com/openfga/language/pkg/go/utils/equivalentchecks"
 
 	fgaSdk "github.com/openfga/go-sdk"
-	"github.com/openfga/go-sdk/internal/constants"
 	"github.com/openfga/go-sdk/internal/tokenfailure"
 	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
@@ -26,8 +25,8 @@ import (
 var correlationIdPattern = regexp.MustCompile(`^[\w\d-]{1,36}$`)
 
 // modelReadRetryParams reads the model once: a failed read either fails the call or sends
-// the checks unmerged right away. MinWaitInMs is unused, but must be valid.
-var modelReadRetryParams = fgaSdk.RetryParams{MaxRetry: 0, MinWaitInMs: constants.DefaultMinWaitInMs}
+// the checks unmerged right away.
+var modelReadRetryParams = fgaSdk.RetryParams{MaxRetry: 0}
 
 func mergeEquivalentChecksEnabled(options *BatchCheckOptions) bool {
 	return options.MergeEquivalentChecks != nil && *options.MergeEquivalentChecks
