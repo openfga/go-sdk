@@ -133,6 +133,10 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 			groups = unmergedGroups(checks)
 			metrics.fallback(ctx, 0)
 		}
+	case errors.As(err, &noToken{}):
+		// BatchCheck requests the token again with the client's retries, as with the option
+		// off, and fails with the token error if it can't get one.
+		groups = unmergedGroups(checks)
 	case errors.As(err, &failed):
 		return nil, failed.err
 	default:
@@ -159,7 +163,7 @@ func authorizationHeader(headers map[string]string) string {
 // so it warns here, once per failed read, when the checks will be sent unmerged.
 func (client *OpenFgaClient) loadModelAliases(ctx _context.Context, key modelCacheKey, headers map[string]string) (*equivalentchecks.Aliases, error) {
 	aliases, err := client.readModelAliases(ctx, key, headers)
-	if err != nil && !errors.As(err, &failedCall{}) {
+	if err != nil && !errors.As(err, &failedCall{}) && !errors.As(err, &noToken{}) {
 		attrs := []any{"store_id", key.storeId, "authorization_model_id", key.authorizationModelId}
 		if status := responseStatusCode(err); status != 0 {
 			attrs = append(attrs, "status", status)
@@ -185,13 +189,25 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	ctx, tokenFailure := tokenfailure.WithMarker(ctx)
 	var response fgaSdk.ReadAuthorizationModelResponse
 	executorResponse, err := client.GetAPIExecutor().ExecuteWithDecode(ctx, request, &response)
-	if err != nil {
-		if tokenFailure.Marked() || modelReadFailsCall(executorResponse, err) {
-			return nil, failedCall{err: err}
-		}
-		return nil, err
+	switch {
+	case err == nil:
+		return newModelAliases(response.AuthorizationModel)
+	case tokenFailure.Marked():
+		return nil, noToken{err: err}
+	case modelReadFailsCall(executorResponse, err):
+		return nil, failedCall{err: err}
 	}
-	return newModelAliases(response.AuthorizationModel)
+	return nil, err
+}
+
+// noToken is a model read that couldn't get an access token. Calls send their checks
+// unmerged, so BatchCheck requests the token with the client's retries, as with the option off.
+type noToken struct {
+	err error
+}
+
+func (e noToken) Error() string {
+	return e.err.Error()
 }
 
 // failedCall is a model read that fails the call. The call returns err, as it would with the
@@ -217,9 +233,9 @@ func modelReadFailsCall(response *fgaSdk.APIExecutorResponse, err error) bool {
 }
 
 // failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
-// the call, else its Retry-After, capped, or modelReadFailureTTL.
+// the call or had no token, else its Retry-After, capped, or modelReadFailureTTL.
 func failedModelReadTTL(err error) time.Duration {
-	if errors.As(err, &failedCall{}) {
+	if errors.As(err, &failedCall{}) || errors.As(err, &noToken{}) {
 		return 0
 	}
 	var retryAfter interface{ RetryAfterDurationInMs() int }

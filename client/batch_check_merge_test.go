@@ -1054,7 +1054,51 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestFails(t *testin
 				assert.Equal(t, 0, server.batchRequestCount(), "merge=%v", merge)
 				assert.Empty(t, logs.warnings())
 				assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+				assert.Empty(t, client.modelCache.failures, "a token failure isn't remembered")
 			}
+		})
+	}
+}
+
+// The model read isn't retried, so its token request isn't either. A token failure it gets
+// sends the checks unmerged, and BatchCheck's own retries can still get a token.
+func TestBatchCheckMerge_ATransientTokenFailureDoesNotFailTheCall(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("merge=%v", merge), func(t *testing.T) {
+			// The first token request fails with a 400 for both ways of sending the client's
+			// credentials, and the next one gets a token.
+			var tokenRequests atomic.Int32
+			issuer := newFakeIssuer(t, func(w http.ResponseWriter) {
+				if tokenRequests.Add(1) <= 2 {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				issueToken(3600)(w)
+			})
+			server := newFakeFgaServer(t)
+			client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withRetries(2))
+			logs := recordLogs(t)
+			meter := recordMetrics(t, client)
+
+			response, err := client.BatchCheck(context.Background()).
+				Body(ClientBatchCheckRequest{Checks: mergeTestChecks()}).
+				Options(BatchCheckOptions{MergeEquivalentChecks: fgaSdk.ToPtr(merge)}).
+				Execute()
+
+			require.NoError(t, err)
+			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
+			assert.Equal(t, unmergedSent, server.sentChecks(t))
+			assert.Equal(t, 0, server.modelReadCount())
+			assert.Empty(t, logs.warnings())
+			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			if !merge {
+				return
+			}
+			// Nothing was remembered: the next call reads the model and merges.
+			_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, 1, server.modelReadCount())
+			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
 		})
 	}
 }
@@ -1174,8 +1218,10 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestTimesOut(t *tes
 				assert.Equal(t, 0, run.fallbacks, name)
 			}
 			assert.Equal(t, tc.issuerRequests, off.issuerRequests)
-			assert.Equal(t, off.issuerRequests, on.issuerRequests)
-			assert.False(t, errors.As(on.err, &failedCall{}), "the call returns the read's own error")
+			// The model read's one attempt requests a token as BatchCheck's does, then the
+			// checks are sent unmerged and BatchCheck requests it as with the option off.
+			assert.Equal(t, 2*off.issuerRequests, on.issuerRequests)
+			assert.False(t, errors.As(on.err, &noToken{}), "the call returns BatchCheck's own error")
 		})
 	}
 }
@@ -1296,8 +1342,8 @@ func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *t
 	}
 }
 
-// A token failure that comes after the call that started the read left still fails a call
-// that waits for it, before anything is sent.
+// A call that waits for a read that gets no token, after the call that started it left,
+// sends its checks unmerged. BatchCheck then gets no token either, and nothing is sent.
 func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *testing.T) {
 	answer := make(chan struct{})
 	var answerOnce sync.Once
@@ -1331,8 +1377,8 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 	}()
 	answerIssuer()
 
-	// A token failure isn't remembered, so a call that comes in after the read returns
-	// requests a token itself, and fails the same way.
+	// A call that comes in after the read returns reads again, since a token failure isn't
+	// remembered, and ends the same way.
 	var tokenErr *oauth2.TokenError
 	require.ErrorAs(t, <-joined, &tokenErr)
 	assert.Equal(t, 0, server.modelReadCount())
@@ -1342,23 +1388,29 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 }
 
 func TestBatchCheckMerge_TheTokenRequestKeepsTheClientsRetries(t *testing.T) {
-	tokenRequests := func(maxRetry int) int32 {
+	tokenRequests := func(merge bool, maxRetry int) int32 {
 		server := newFakeFgaServer(t)
 		issuer := newFakeIssuer(t, issuerStatus(http.StatusTooManyRequests))
 		client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withRetries(maxRetry))
 
-		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+		_, err := client.BatchCheck(context.Background()).
+			Body(ClientBatchCheckRequest{Checks: mergeTestChecks()}).
+			Options(BatchCheckOptions{MergeEquivalentChecks: fgaSdk.ToPtr(merge)}).
+			Execute()
 
 		var tokenErr *oauth2.TokenError
 		require.ErrorAs(t, err, &tokenErr)
 		assert.Equal(t, 0, server.modelReadCount())
 		return issuer.requests.Load()
 	}
+	// The token requests the model read adds to those BatchCheck makes with the option off.
+	modelRead := func(maxRetry int) int32 {
+		return tokenRequests(true, maxRetry) - tokenRequests(false, maxRetry)
+	}
 
-	once := tokenRequests(0)
-	// The token request is retried twice. The model read isn't sent again, which would
-	// request a token three more times.
-	assert.Equal(t, 3*once, tokenRequests(2))
+	// The read's token request is retried twice. The read itself isn't sent again, which
+	// would request a token three times as often again.
+	assert.Equal(t, 3*modelRead(0), modelRead(2))
 }
 
 func TestBatchCheckMerge_TheNextCallWorksAfterAFailedTokenRequest(t *testing.T) {
@@ -1696,11 +1748,12 @@ func TestModelReadFailsCall(t *testing.T) {
 	}
 }
 
-func TestFailedCall_HasTheReadsMessage(t *testing.T) {
+func TestReadErrors_HaveTheReadsMessage(t *testing.T) {
 	t.Parallel()
 
 	readErr := errors.New("403 forbidden")
 	assert.EqualError(t, failedCall{err: readErr}, readErr.Error())
+	assert.EqualError(t, noToken{err: readErr}, readErr.Error())
 }
 
 func TestFailedModelReadTTL(t *testing.T) {
