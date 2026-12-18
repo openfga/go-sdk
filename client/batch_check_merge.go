@@ -134,8 +134,8 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 			metrics.fallback(ctx, 0)
 		}
 	case errors.As(err, &noToken{}):
-		// BatchCheck requests the token again with the client's retries, as with the option
-		// off, and fails with the token error if it can't get one.
+		// The read, or a recent one, had no token. BatchCheck requests it with the client's
+		// retries, as with the option off, and fails with the token error if it gets none.
 		groups = unmergedGroups(checks)
 	case started && errors.As(err, &failed):
 		return nil, failed.err
@@ -202,8 +202,8 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	return nil, err
 }
 
-// noToken is a model read that couldn't get an access token. Calls send their checks
-// unmerged, so BatchCheck requests the token with the client's retries, as with the option off.
+// noToken is a model read that couldn't get an access token. It's remembered for
+// modelReadFailureTTL, and calls send unmerged so BatchCheck gets the token as with the option off.
 type noToken struct {
 	err error
 }
@@ -239,10 +239,14 @@ func modelReadFailsCall(response *fgaSdk.APIExecutorResponse, err error) bool {
 }
 
 // failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
-// the call or had no token, else its Retry-After, capped, or modelReadFailureTTL.
+// the call, modelReadFailureTTL if it had no token, else its Retry-After, capped, or that.
 func failedModelReadTTL(err error) time.Duration {
-	if errors.As(err, &failedCall{}) || errors.As(err, &noToken{}) {
+	switch {
+	case errors.As(err, &failedCall{}):
 		return 0
+	case errors.As(err, &noToken{}):
+		// A token error has no Retry-After from the API.
+		return modelReadFailureTTL
 	}
 	var retryAfter interface{ RetryAfterDurationInMs() int }
 	if errors.As(err, &retryAfter) && retryAfter.RetryAfterDurationInMs() > 0 {

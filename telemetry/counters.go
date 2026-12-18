@@ -32,7 +32,7 @@ var BatchCheckChecksSent = &Counter{
 
 var BatchCheckMergeFallback = &Counter{
 	Name:        METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK,
-	Description: "The total number of BatchCheck calls with MergeEquivalentChecks on that fell back to sending their checks unmerged, because the authorization model read failed with an error that doesn't fail the call (such as a 429, a 5xx or a timeout), a recent read failed that way, a read another call started failed in a way that fails only that call (such as a 401 or 403), or the checks couldn't be grouped. A model read that couldn't get an access token isn't counted.",
+	Description: "The total number of BatchCheck calls with MergeEquivalentChecks on that fell back to sending their checks unmerged, because the authorization model read failed with an error that doesn't fail the call (such as a 429, a 5xx or a timeout), a recent read failed that way, a read another call started failed in a way that fails only that call (such as a 401 or 403), or the checks couldn't be grouped. A call whose model read, or a recent one, couldn't get an access token isn't counted.",
 }
 
 var ModelCacheLookup = &Counter{

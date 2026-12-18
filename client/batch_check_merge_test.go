@@ -1031,10 +1031,59 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestFails(t *testin
 				assert.Equal(t, 0, server.batchRequestCount(), "merge=%v", merge)
 				assert.Empty(t, logs.warnings())
 				assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
-				assert.Empty(t, client.modelCache.failures, "a token failure isn't remembered")
+				if merge {
+					assert.Len(t, client.modelCache.failures, 1, "the token failure is remembered")
+				}
 			}
 		})
 	}
+}
+
+// A token failure is remembered for modelReadFailureTTL. Calls meanwhile skip the read and its
+// token request, and request a token only for BatchCheck, as with the option off.
+func TestBatchCheckMerge_RemembersATokenFailureBriefly(t *testing.T) {
+	var tokenErr *oauth2.TokenError
+	callWithTheOptionOff := func() int32 {
+		server := newFakeFgaServer(t)
+		issuer := newFakeIssuer(t, issuerStatus(http.StatusTooManyRequests))
+		client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+		_, err := client.BatchCheck(context.Background()).Body(ClientBatchCheckRequest{Checks: mergeTestChecks()}).Execute()
+		require.ErrorAs(t, err, &tokenErr)
+		return issuer.requests.Load()
+	}
+	off := callWithTheOptionOff()
+
+	server := newFakeFgaServer(t)
+	issuer := newFakeIssuer(t, issuerStatus(http.StatusTooManyRequests))
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	clock := newTestClock()
+	client.modelCache.now = clock.Now
+	logs := recordLogs(t)
+	meter := recordMetrics(t, client)
+
+	// The first call's read requests a token, then BatchCheck does.
+	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.ErrorAs(t, err, &tokenErr)
+	assert.Equal(t, 2*off, issuer.requests.Load())
+
+	// Just before the window ends, a call goes straight to BatchCheck.
+	clock.Advance(modelReadFailureTTL - time.Millisecond)
+	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.ErrorAs(t, err, &tokenErr)
+	assert.Equal(t, 3*off, issuer.requests.Load())
+
+	// Once it ends, the next call reads the model again, and merges.
+	issuer.setResponse(issueToken(3600))
+	clock.Advance(time.Millisecond)
+	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, server.modelReadCount())
+	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
+
+	assert.Empty(t, logs.warnings())
+	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+	miss := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT: "miss"})}
+	assert.Equal(t, []counterAdd{miss, miss, miss}, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP))
 }
 
 // The model read isn't retried, so its token request isn't either. A token failure it gets
@@ -1054,6 +1103,8 @@ func TestBatchCheckMerge_ATransientTokenFailureDoesNotFailTheCall(t *testing.T) 
 			})
 			server := newFakeFgaServer(t)
 			client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withRetries(2))
+			clock := newTestClock()
+			client.modelCache.now = clock.Now
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
@@ -1071,7 +1122,9 @@ func TestBatchCheckMerge_ATransientTokenFailureDoesNotFailTheCall(t *testing.T) 
 			if !merge {
 				return
 			}
-			// Nothing was remembered: the next call reads the model and merges.
+			// Once the token failure is no longer remembered, the next call reads the model and
+			// merges.
+			clock.Advance(modelReadFailureTTL)
 			_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, 1, server.modelReadCount())
@@ -1434,8 +1487,8 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 	}()
 	answerIssuer()
 
-	// A call that comes in after the read returns reads again, since a token failure isn't
-	// remembered, and ends the same way.
+	// A call that comes in after the read returns gets its remembered token failure, and ends
+	// the same way.
 	var tokenErr *oauth2.TokenError
 	require.ErrorAs(t, <-joined, &tokenErr)
 	assert.Equal(t, 0, server.modelReadCount())
@@ -1474,12 +1527,15 @@ func TestBatchCheckMerge_TheNextCallWorksAfterAFailedTokenRequest(t *testing.T) 
 	server := newFakeFgaServer(t)
 	issuer := newFakeIssuer(t, issuerStatus(http.StatusTooManyRequests))
 	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	clock := newTestClock()
+	client.modelCache.now = clock.Now
 
 	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 	var tokenErr *oauth2.TokenError
 	require.ErrorAs(t, err, &tokenErr)
 
 	issuer.setResponse(issueToken(3600))
+	clock.Advance(modelReadFailureTTL)
 	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 
 	require.NoError(t, err)
@@ -1494,6 +1550,8 @@ func TestBatchCheckMerge_FailsWhenTheModelReadCannotRenewTheToken(t *testing.T) 
 	server := newFakeFgaServer(t)
 	issuer := newFakeIssuer(t, issueToken(1))
 	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	clock := newTestClock()
+	client.modelCache.now = clock.Now
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 
@@ -1510,6 +1568,7 @@ func TestBatchCheckMerge_FailsWhenTheModelReadCannotRenewTheToken(t *testing.T) 
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 
 	issuer.setResponse(issueToken(1))
+	clock.Advance(modelReadFailureTTL)
 	_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, server.modelReadCount())
@@ -1836,6 +1895,7 @@ func TestFailedModelReadTTL(t *testing.T) {
 		want time.Duration
 	}{
 		{name: "fails the call", err: failedCall{err: fgaSdk.FgaApiAuthenticationError{}}, want: 0},
+		{name: "no token", err: noToken{err: errors.New("oauth2: cannot fetch token")}, want: modelReadFailureTTL},
 		{name: "429 with Retry-After", err: apiError(http.StatusTooManyRequests, "30"), want: 30 * time.Second},
 		{name: "503 with Retry-After", err: fmt.Errorf("read: %w", apiError(http.StatusServiceUnavailable, "2")), want: 2 * time.Second},
 		{name: "Retry-After over the cap", err: apiError(http.StatusTooManyRequests, "3600"), want: maxModelReadFailureTTL},
