@@ -898,27 +898,29 @@ func TestBatchCheckMerge_ACancelledCallReturnsTheContextError(t *testing.T) {
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
 }
 
-// A call whose deadline is shorter than the model read still fills the cache, so only the
-// first call pays for the read.
-func TestBatchCheckMerge_ACallThatTimesOutStillFillsTheCache(t *testing.T) {
+// A call that gives up before the model read returns, for example because its deadline is
+// shorter, still fills the cache, so only the first call pays for the read.
+func TestBatchCheckMerge_ACallThatGivesUpStillFillsTheCache(t *testing.T) {
 	server := newFakeFgaServer(t)
 	release := server.gateModelReads(t)
 	client := newMergeTestClient(t, server.server.URL)
 	meter := recordMetrics(t, client)
-	callWithin := func(timeout time.Duration) error {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
-		return err
-	}
-
 	// The first call gives up while its read is held. The read then returns on its own.
-	require.ErrorIs(t, callWithin(20*time.Millisecond), context.DeadlineExceeded)
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
+		first <- err
+	}()
+	waitForModelRead(t, client.modelCache, mergeReadKey)
+	cancel()
+	require.ErrorIs(t, <-first, context.Canceled)
 	release()
 	waitForNoRead(t, client.modelCache, mergeReadKey)
 
 	for range 4 {
-		require.NoError(t, callWithin(5*time.Second))
+		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+		require.NoError(t, err)
 	}
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Len(t, server.sentChecks(t), 8, "each of the 4 calls sends 2 merged checks")

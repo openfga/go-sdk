@@ -14,7 +14,8 @@ const modelCacheSize = 32
 // maxModelReadFailures caps how many failed reads a client remembers.
 const maxModelReadFailures = 1000
 
-// modelReadTimeout bounds a model read. Calls don't cancel it, so it needs a limit of its own.
+// modelReadTimeout bounds a model read's HTTP request, since calls don't cancel it. A token
+// source that stalls ignores it.
 const modelReadTimeout = 10 * time.Second
 
 // modelCacheKey identifies a model. Model IDs are unique per store, so the key has both.

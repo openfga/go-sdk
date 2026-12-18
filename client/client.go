@@ -166,8 +166,9 @@ type BatchCheckOptions struct {
 	// reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
 	// the option off.
 	//
-	// Calls that send the same Authorization header share a model read. The read has its own
-	// 10 second timeout and goes on if the call's context ends, so later calls can use it.
+	// Calls that send the same Authorization header share a model read. Its HTTP request has
+	// a 10 second timeout, which a stalled token request ignores, and the read goes on if
+	// the call's context ends, so later calls can use it.
 	//
 	// The call fails before anything is sent if the store or model doesn't exist, or reading
 	// the model returns a 401 or 403. Calls that shared that read send their checks unmerged
@@ -176,10 +177,10 @@ type BatchCheckOptions struct {
 	// retries; if it still can't get one, the call fails with the token error and sends
 	// nothing. If the model read fails for another reason, like a 429, a 5xx, a timeout or a
 	// network error, the checks are sent unmerged and a warning is logged with log/slog. The
-	// model read isn't retried. Calls then send unmerged without reading the model for the
-	// response's Retry-After, up to 60 seconds, or for 1 second without one. If the call's
-	// context ends before the model is read, the call returns the context's error and sends
-	// nothing.
+	// model read isn't retried. Calls with the same Authorization header then send unmerged
+	// without reading the model for the response's Retry-After, up to 60 seconds, or for 1
+	// second without one. If the call's context ends before the model is read, the call
+	// returns the context's error and sends nothing.
 	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 
