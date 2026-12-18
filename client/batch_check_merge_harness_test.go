@@ -317,27 +317,29 @@ func allowedByID(t *testing.T, response *fgaSdk.BatchCheckResponse) map[string]b
 	return allowed
 }
 
-// waitForModelReadWaiters returns once n calls wait for the client's read of key.
-// It fails the test if that doesn't happen within 10 seconds, for example because a call
-// returned before it started waiting.
-func waitForModelReadWaiters[V any](t *testing.T, cache *modelCache[V], key modelCacheKey, n int) {
+// mergeReadKey is the read key of calls without their own Authorization header.
+var mergeReadKey = modelReadKey{modelCacheKey: modelCacheKey{mergeStoreId, mergeModelId}}
+
+// waitFor returns once done reports true, or fails the test after 10 seconds.
+func waitFor(t *testing.T, what string, done func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for {
-		cache.mu.Lock()
-		waiters := -1
-		if pending := cache.reads[key]; pending != nil {
-			waiters = pending.waiters
-		}
-		cache.mu.Unlock()
-		if waiters == n {
-			return
-		}
+	for !done() {
 		if time.Now().After(deadline) {
-			t.Fatalf("waiting for %d calls to wait for the read of %v: %d waiting (-1: no read)", n, key, waiters)
+			t.Fatalf("waited 10 seconds for %s", what)
 		}
 		runtime.Gosched()
 	}
+}
+
+// waitForModelRead returns once a read of key is in flight.
+func waitForModelRead[V any](t *testing.T, cache *modelCache[V], key modelReadKey) {
+	t.Helper()
+	waitFor(t, "the model read to start", func() bool {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return cache.reads[key] != nil
+	})
 }
 
 // logRecorder keeps the records logged with log/slog while a test runs.

@@ -3,18 +3,21 @@ package client
 import (
 	"context"
 	"errors"
-	"net/url"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-var testModelKey = modelCacheKey{storeId: "01GXSB9YR785C4FYS3C0RTG7B2", authorizationModelId: "01GXSA8YR785C4FYS3C0RTG7B1"}
+var (
+	testModelKey = modelCacheKey{storeId: "01GXSB9YR785C4FYS3C0RTG7B2", authorizationModelId: "01GXSA8YR785C4FYS3C0RTG7B1"}
+	testReadKey  = modelReadKey{modelCacheKey: testModelKey}
+)
 
 // testModelReader counts reads. If release is set, a read waits for it (or for its
 // context to end). If started is set, a read sends its context there first.
@@ -47,7 +50,7 @@ type lookupResult struct {
 	err   error
 }
 
-func lookupAsync(ctx context.Context, cache *modelCache[string], key modelCacheKey, read modelReader[string]) <-chan lookupResult {
+func lookupAsync(ctx context.Context, cache *modelCache[string], key modelReadKey, read modelReader[string]) <-chan lookupResult {
 	result := make(chan lookupResult, 1)
 	go func() {
 		value, hit, err := cache.lookup(ctx, key, read)
@@ -59,110 +62,78 @@ func lookupAsync(ctx context.Context, cache *modelCache[string], key modelCacheK
 func TestModelCache_ParallelLookupsShareOneRead(t *testing.T) {
 	t.Parallel()
 
-	const callers = 50
-	cache := newModelCache[string](modelCacheSize)
-	reader := &testModelReader{release: make(chan struct{}), value: "aliases"}
+	synctest.Test(t, func(t *testing.T) {
+		const callers = 50
+		cache := newModelCache[string](modelCacheSize)
+		reader := &testModelReader{release: make(chan struct{}), value: "aliases"}
 
-	results := make([]<-chan lookupResult, callers)
-	for i := range results {
-		results[i] = lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	}
-	waitForModelReadWaiters(t, cache, testModelKey, callers)
-	close(reader.release)
+		results := make([]<-chan lookupResult, callers)
+		for i := range results {
+			results[i] = lookupAsync(context.Background(), cache, testReadKey, reader.read)
+		}
+		synctest.Wait() // every caller waits for the read
+		close(reader.release)
 
-	for _, result := range results {
-		got := <-result
-		require.NoError(t, got.err)
-		assert.Equal(t, "aliases", got.value)
-		// Waiting for a read in flight is a miss.
-		assert.False(t, got.hit)
-	}
-	assert.Equal(t, int32(1), reader.calls.Load())
+		for _, result := range results {
+			got := <-result
+			require.NoError(t, got.err)
+			assert.Equal(t, "aliases", got.value)
+			// Waiting for a read in flight is a miss.
+			assert.False(t, got.hit)
+		}
+		assert.Equal(t, int32(1), reader.calls.Load())
 
-	value, hit, err := cache.lookup(context.Background(), testModelKey, reader.read)
-	require.NoError(t, err)
-	assert.True(t, hit)
-	assert.Equal(t, "aliases", value)
-	assert.Equal(t, int32(1), reader.calls.Load())
+		value, hit, err := cache.lookup(context.Background(), testReadKey, reader.read)
+		require.NoError(t, err)
+		assert.True(t, hit)
+		assert.Equal(t, "aliases", value)
+		assert.Equal(t, int32(1), reader.calls.Load())
+	})
 }
 
 func TestModelCache_EveryWaiterGetsTheError(t *testing.T) {
 	t.Parallel()
 
-	readErr := errors.New("read failed")
-	cache := newModelCache[string](modelCacheSize)
-	reader := &testModelReader{release: make(chan struct{}), err: readErr}
+	synctest.Test(t, func(t *testing.T) {
+		readErr := errors.New("read failed")
+		cache := newModelCache[string](modelCacheSize)
+		reader := &testModelReader{release: make(chan struct{}), err: readErr}
 
-	first := lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	second := lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	waitForModelReadWaiters(t, cache, testModelKey, 2)
-	close(reader.release)
+		first := lookupAsync(context.Background(), cache, testReadKey, reader.read)
+		second := lookupAsync(context.Background(), cache, testReadKey, reader.read)
+		synctest.Wait()
+		close(reader.release)
 
-	for _, result := range []<-chan lookupResult{first, second} {
-		got := <-result
-		assert.ErrorIs(t, got.err, readErr)
-		assert.False(t, got.hit)
-	}
-	assert.Equal(t, int32(1), reader.calls.Load())
+		for _, result := range []<-chan lookupResult{first, second} {
+			got := <-result
+			assert.ErrorIs(t, got.err, readErr)
+			assert.False(t, got.hit)
+		}
+		assert.Equal(t, int32(1), reader.calls.Load())
+	})
 }
 
 func TestModelCache_FailuresAreNotCached(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
-	failing := &testModelReader{err: errors.New("429")}
+	failing := &testModelReader{err: errors.New("401")}
 
-	_, hit, err := cache.lookup(context.Background(), testModelKey, failing.read)
+	_, hit, err := cache.lookup(context.Background(), testReadKey, failing.read)
 	require.Error(t, err)
 	assert.False(t, hit)
 
 	working := &testModelReader{value: "aliases"}
-	value, hit, err := cache.lookup(context.Background(), testModelKey, working.read)
+	value, hit, err := cache.lookup(context.Background(), testReadKey, working.read)
 	require.NoError(t, err)
 	assert.False(t, hit)
 	assert.Equal(t, "aliases", value)
 	assert.Equal(t, int32(1), working.calls.Load())
-
-	value, hit, err = cache.lookup(context.Background(), testModelKey, working.read)
-	require.NoError(t, err)
-	assert.True(t, hit)
-	assert.Equal(t, "aliases", value)
-	assert.Equal(t, int32(1), working.calls.Load())
-}
-
-func TestModelCache_CancelledWaiterLeavesTheReadToOthers(t *testing.T) {
-	t.Parallel()
-
-	cache := newModelCache[string](modelCacheSize)
-	reader := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "aliases"}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	leaving := lookupAsync(ctx, cache, testModelKey, reader.read)
-	readCtx := <-reader.started
-	staying := lookupAsync(context.Background(), cache, testModelKey, reader.read)
-	waitForModelReadWaiters(t, cache, testModelKey, 2)
-
-	cancel()
-	got := <-leaving
-	assert.ErrorIs(t, got.err, context.Canceled)
-	assert.False(t, got.hit)
-	// The read goes on for the call still waiting.
-	require.NoError(t, readCtx.Err())
-
-	close(reader.release)
-	got = <-staying
-	require.NoError(t, got.err)
-	assert.Equal(t, "aliases", got.value)
-
-	_, hit, err := cache.lookup(context.Background(), testModelKey, reader.read)
-	require.NoError(t, err)
-	assert.True(t, hit)
-	assert.Equal(t, int32(1), reader.calls.Load())
 }
 
 // waitForNoRead returns once no read of key is registered, or fails the test after 10
 // seconds.
-func waitForNoRead(t *testing.T, cache *modelCache[string], key modelCacheKey) {
+func waitForNoRead[V any](t *testing.T, cache *modelCache[V], key modelReadKey) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -179,153 +150,107 @@ func waitForNoRead(t *testing.T, cache *modelCache[string], key modelCacheKey) {
 	}
 }
 
-func TestModelCache_LastWaiterLeavingCancelsTheRead(t *testing.T) {
+func TestModelCache_ACallThatLeavesDoesNotStopTheRead(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
-	reads := &testModelReader{release: make(chan struct{})} // never released: only cancelling ends it
+	reader := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "aliases"}
+	type traceKey struct{}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	leaving := lookupAsync(ctx, cache, testModelKey, reads.read)
-	waitForModelReadWaiters(t, cache, testModelKey, 1)
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), traceKey{}, "trace"))
+	leaving := lookupAsync(ctx, cache, testReadKey, reader.read)
+	readCtx := <-reader.started
 	cancel()
-
 	got := <-leaving
 	assert.ErrorIs(t, got.err, context.Canceled)
-	waitForNoRead(t, cache, testModelKey)
+	assert.False(t, got.hit)
 
-	// The cancelled read failed, so the next call reads again.
-	fresh := &testModelReader{value: "fresh"}
-	value, hit, err := cache.lookup(context.Background(), testModelKey, fresh.read)
+	// The read keeps the call's values, not its cancellation, and has its own timeout.
+	require.NoError(t, readCtx.Err())
+	assert.Equal(t, "trace", readCtx.Value(traceKey{}))
+	deadline, ok := readCtx.Deadline()
+	require.True(t, ok)
+	assert.WithinDuration(t, time.Now().Add(modelReadTimeout), deadline, 5*time.Second)
+
+	close(reader.release)
+	waitForNoRead(t, cache, testReadKey)
+
+	value, hit, err := cache.lookup(context.Background(), testReadKey, reader.read)
 	require.NoError(t, err)
-	assert.False(t, hit)
-	assert.Equal(t, "fresh", value)
-	assert.Equal(t, int32(1), reads.calls.Load())
-	assert.Equal(t, int32(1), fresh.calls.Load())
+	assert.True(t, hit, "the read's model is kept after its caller left")
+	assert.Equal(t, "aliases", value)
+	assert.Equal(t, int32(1), reader.calls.Load())
 }
 
-// stalledRead makes reads that don't watch their context until release is closed, like a
-// token request made with the credentials' context. Each read counts itself in calls, and
-// started is closed once one has.
-type stalledRead struct {
-	calls     atomic.Int32
-	started   chan struct{}
-	startOnce sync.Once
-	release   chan struct{}
+func TestModelCache_TheReadTimesOut(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		cache := newModelCache[string](modelCacheSize)
+		reader := &testModelReader{release: make(chan struct{})} // never released
+		start := time.Now()
+
+		_, _, err := cache.lookup(context.Background(), testReadKey, reader.read)
+
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, modelReadTimeout, time.Since(start))
+	})
 }
 
-func newStalledRead() *stalledRead {
-	return &stalledRead{started: make(chan struct{}), release: make(chan struct{})}
-}
-
-func (r *stalledRead) stall() {
-	r.calls.Add(1)
-	r.startOnce.Do(func() { close(r.started) })
-	<-r.release
-}
-
-// returning is a read that returns value and err once released, whether or not its context
-// has ended: it failed or succeeded on its own.
-func (r *stalledRead) returning(value string, err error) modelReader[string] {
-	return func(context.Context) (string, error) {
-		r.stall()
-		return value, err
-	}
-}
-
-// thenSending is a read that, once released, sends a request with its context, like the
-// model read once it has a token. The request fails if the context has ended.
-func (r *stalledRead) thenSending(value string) modelReader[string] {
-	return func(ctx context.Context) (string, error) {
-		r.stall()
-		if err := ctx.Err(); err != nil {
-			return "", &url.Error{Op: "Get", URL: "https://fga.example/stores/s/authorization-models/m", Err: err}
-		}
-		return value, nil
-	}
-}
-
-func TestModelCache_OneReadPerModelUntilItReturns(t *testing.T) {
+func TestModelCache_OneReadPerKeyWhileCallsGiveUp(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
-	stalled := newStalledRead()
-	read := stalled.thenSending("aliases")
+	reader := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "aliases"}
 
-	// Calls that give up don't each leave a read behind: they wait for the one in flight.
-	for range 5 {
+	for i := range 5 {
 		ctx, cancel := context.WithCancel(context.Background())
-		leaving := lookupAsync(ctx, cache, testModelKey, read)
-		waitForModelReadWaiters(t, cache, testModelKey, 1)
+		leaving := lookupAsync(ctx, cache, testReadKey, reader.read)
+		if i == 0 {
+			<-reader.started
+		}
 		cancel()
 		assert.ErrorIs(t, (<-leaving).err, context.Canceled)
 	}
-	<-stalled.started
-	assert.Equal(t, int32(1), stalled.calls.Load())
 
-	// A call that comes in after every caller left waits for that read. The read fails
-	// because it was cancelled, so the call gets errReadCancelled, not a context error it
-	// didn't cause.
-	joined := lookupAsync(context.Background(), cache, testModelKey, read)
-	waitForModelReadWaiters(t, cache, testModelKey, 1)
-	close(stalled.release)
+	joined := lookupAsync(context.Background(), cache, testReadKey, reader.read)
+	close(reader.release)
 	got := <-joined
-	assert.ErrorIs(t, got.err, errReadCancelled)
-	assert.NotErrorIs(t, got.err, context.Canceled)
-	assert.Equal(t, int32(1), stalled.calls.Load())
-
-	// The failure isn't kept: the next call reads again.
-	fresh := &testModelReader{value: "fresh"}
-	value, _, err := cache.lookup(context.Background(), testModelKey, fresh.read)
-	require.NoError(t, err)
-	assert.Equal(t, "fresh", value)
+	require.NoError(t, got.err)
+	assert.Equal(t, "aliases", got.value)
+	assert.Equal(t, int32(1), reader.calls.Load())
 }
 
-func TestModelCache_AReadThatFailsOnItsOwnKeepsItsErrorAfterEveryCallerLeft(t *testing.T) {
+func TestModelCache_CallsWithAnotherAuthorizationReadOnTheirOwn(t *testing.T) {
 	t.Parallel()
 
 	cache := newModelCache[string](modelCacheSize)
-	stalled := newStalledRead()
-	readErr := errors.New("401")
-	read := stalled.returning("", readErr)
+	badKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer bad"}
+	goodKey := modelReadKey{modelCacheKey: testModelKey, authorization: "Bearer good"}
+	bad := &testModelReader{started: make(chan context.Context, 1), release: make(chan struct{}), value: "late"}
+	good := &testModelReader{value: "aliases"}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	leaving := lookupAsync(ctx, cache, testModelKey, read)
-	<-stalled.started
-	cancel()
-	assert.ErrorIs(t, (<-leaving).err, context.Canceled)
-
-	// The cancellation didn't cause the failure, so a call that comes in before the read
-	// returns gets the read's own error.
-	joined := lookupAsync(context.Background(), cache, testModelKey, read)
-	waitForModelReadWaiters(t, cache, testModelKey, 1)
-	close(stalled.release)
-	got := <-joined
-	assert.ErrorIs(t, got.err, readErr)
-	assert.NotErrorIs(t, got.err, errReadCancelled)
-	assert.Equal(t, int32(1), stalled.calls.Load())
-}
-
-func TestModelCache_ACancelledReadThatSucceedsIsKept(t *testing.T) {
-	t.Parallel()
-
-	cache := newModelCache[string](modelCacheSize)
-	stalled := newStalledRead()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	leaving := lookupAsync(ctx, cache, testModelKey, stalled.returning("late", nil))
-	waitForModelReadWaiters(t, cache, testModelKey, 1)
-	cancel()
-	assert.ErrorIs(t, (<-leaving).err, context.Canceled)
-
-	close(stalled.release)
-	waitForNoRead(t, cache, testModelKey)
-
-	value, hit, err := cache.lookup(context.Background(), testModelKey, (&testModelReader{}).read)
+	held := lookupAsync(context.Background(), cache, badKey, bad.read)
+	<-bad.started
+	value, hit, err := cache.lookup(context.Background(), goodKey, good.read)
 	require.NoError(t, err)
-	assert.True(t, hit, "a model is the same whoever asked for it, so a late success is kept")
-	assert.Equal(t, "late", value)
-	assert.Equal(t, int32(1), stalled.calls.Load())
+	assert.False(t, hit)
+	assert.Equal(t, "aliases", value)
+
+	// The held read succeeds too. The model is kept once, by store and model.
+	close(bad.release)
+	got := <-held
+	require.NoError(t, got.err)
+	assert.Equal(t, "late", got.value)
+	waitForNoRead(t, cache, badKey)
+	assert.Equal(t, 1, cache.order.Len())
+
+	value, hit, err = cache.lookup(context.Background(), modelReadKey{modelCacheKey: testModelKey}, (&testModelReader{}).read)
+	require.NoError(t, err)
+	assert.True(t, hit, "a model is the same whoever read it")
+	assert.Equal(t, "aliases", value)
+	assert.Equal(t, int32(1), bad.calls.Load())
+	assert.Equal(t, int32(1), good.calls.Load())
 }
 
 func TestModelCache_DoesNotReadForACancelledContext(t *testing.T) {
@@ -336,7 +261,7 @@ func TestModelCache_DoesNotReadForACancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, hit, err := cache.lookup(ctx, testModelKey, reader.read)
+	_, hit, err := cache.lookup(ctx, testReadKey, reader.read)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.False(t, hit)
 	assert.Equal(t, int32(0), reader.calls.Load())
@@ -347,12 +272,12 @@ func TestModelCache_CachedValueIgnoresCancelledContext(t *testing.T) {
 
 	cache := newModelCache[string](modelCacheSize)
 	reader := &testModelReader{value: "aliases"}
-	_, _, err := cache.lookup(context.Background(), testModelKey, reader.read)
+	_, _, err := cache.lookup(context.Background(), testReadKey, reader.read)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	value, hit, err := cache.lookup(ctx, testModelKey, reader.read)
+	value, hit, err := cache.lookup(ctx, testReadKey, reader.read)
 	require.NoError(t, err)
 	assert.True(t, hit)
 	assert.Equal(t, "aliases", value)
@@ -364,13 +289,13 @@ func TestModelCache_ReadPanicIsAnError(t *testing.T) {
 	cache := newModelCache[string](modelCacheSize)
 	panicking := func(context.Context) (string, error) { panic("bad model") }
 
-	_, hit, err := cache.lookup(context.Background(), testModelKey, panicking)
+	_, hit, err := cache.lookup(context.Background(), testReadKey, panicking)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bad model")
 	assert.False(t, hit)
 
 	reader := &testModelReader{value: "aliases"}
-	value, hit, err := cache.lookup(context.Background(), testModelKey, reader.read)
+	value, hit, err := cache.lookup(context.Background(), testReadKey, reader.read)
 	require.NoError(t, err)
 	assert.False(t, hit)
 	assert.Equal(t, "aliases", value)
@@ -384,7 +309,7 @@ func TestModelCache_EvictsLeastRecentlyUsed(t *testing.T) {
 	var mu sync.Mutex
 	lookup := func(modelId string) bool {
 		t.Helper()
-		key := modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: modelId}
+		key := modelReadKey{modelCacheKey: modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: modelId}}
 		value, hit, err := cache.lookup(context.Background(), key, func(context.Context) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -415,15 +340,16 @@ func TestModelCache_DefaultSizeIs32(t *testing.T) {
 
 	cache := newModelCache[string](modelCacheSize)
 	reader := &testModelReader{value: "aliases"}
+	keyFor := func(modelId string) modelReadKey {
+		return modelReadKey{modelCacheKey: modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: modelId}}
+	}
 	for i := range 33 {
-		key := modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: string(rune('A' + i))}
-		_, _, err := cache.lookup(context.Background(), key, reader.read)
+		_, _, err := cache.lookup(context.Background(), keyFor(string(rune('A'+i))), reader.read)
 		require.NoError(t, err)
 	}
 
 	assert.Equal(t, 32, cache.order.Len())
-	first := modelCacheKey{storeId: testModelKey.storeId, authorizationModelId: "A"}
-	_, hit, err := cache.lookup(context.Background(), first, reader.read)
+	_, hit, err := cache.lookup(context.Background(), keyFor("A"), reader.read)
 	require.NoError(t, err)
 	assert.False(t, hit, "the least recently used model was dropped")
 }
@@ -438,10 +364,10 @@ func TestModelCache_KeysOnStoreAndModel(t *testing.T) {
 		modelB = "01GXSA8YR785C4FYS3C0RTG7B4"
 	)
 	cache := newModelCache[string](modelCacheSize)
-	keys := []modelCacheKey{
-		{storeId: storeA, authorizationModelId: modelA},
-		{storeId: storeB, authorizationModelId: modelA}, // two stores, same model ID
-		{storeId: storeA, authorizationModelId: modelB}, // same store, two models
+	keys := []modelReadKey{
+		{modelCacheKey: modelCacheKey{storeId: storeA, authorizationModelId: modelA}},
+		{modelCacheKey: modelCacheKey{storeId: storeB, authorizationModelId: modelA}}, // two stores, same model ID
+		{modelCacheKey: modelCacheKey{storeId: storeA, authorizationModelId: modelB}}, // same store, two models
 	}
 
 	for _, key := range keys {
@@ -469,7 +395,7 @@ func TestModelCache_NilCacheReadsEveryTime(t *testing.T) {
 	reader := &testModelReader{value: "aliases"}
 
 	for range 2 {
-		value, hit, err := cache.lookup(context.Background(), testModelKey, reader.read)
+		value, hit, err := cache.lookup(context.Background(), testReadKey, reader.read)
 		require.NoError(t, err)
 		assert.False(t, hit)
 		assert.Equal(t, "aliases", value)

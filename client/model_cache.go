@@ -3,13 +3,16 @@ package client
 import (
 	"container/list"
 	_context "context"
-	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // modelCacheSize is how many models a client keeps. Apps rarely use more than a few.
 const modelCacheSize = 32
+
+// modelReadTimeout bounds a model read. Calls don't cancel it, so it needs a limit of its own.
+const modelReadTimeout = 10 * time.Second
 
 // modelCacheKey identifies a model. Model IDs are unique per store, so the key has both.
 type modelCacheKey struct {
@@ -17,22 +20,25 @@ type modelCacheKey struct {
 	authorizationModelId string
 }
 
+// modelReadKey identifies a read. Calls share one only if they send the same Authorization
+// header, so one call's credentials can't fail another call.
+type modelReadKey struct {
+	modelCacheKey
+	authorization string
+}
+
 // modelCache keeps what BatchCheck's MergeEquivalentChecks needs from each authorization
 // model a client reads. A model never changes once it's written, so nothing goes stale.
-// Only successful reads are kept, and the least recently used model is dropped first.
+// The least recently used model is dropped first.
 //
-// Calls for the same model share one read. Each call stops waiting when its own context
-// ends. Once no call is waiting, the read's context is cancelled, which stops a read that
-// watches its context. One that doesn't, like a token request made with the credentials'
-// context, runs until it returns. Either way, a read stays registered until it returns, so
-// there's at most one read per model: a call that comes in meanwhile waits for it, with its
-// own context, instead of starting another.
+// Only successful reads are kept. Calls with the same read key share one read, which goes on
+// even if they all stop waiting.
 type modelCache[V any] struct {
 	mu       sync.Mutex
 	capacity int
 	order    *list.List // of *modelCacheEntry[V], most recently used first
 	entries  map[modelCacheKey]*list.Element
-	reads    map[modelCacheKey]*modelRead[V]
+	reads    map[modelReadKey]*modelRead[V]
 }
 
 type modelCacheEntry[V any] struct {
@@ -42,23 +48,9 @@ type modelCacheEntry[V any] struct {
 
 // modelRead is a read in flight. value and err are set before done is closed.
 type modelRead[V any] struct {
-	done    chan struct{}
-	value   V
-	err     error
-	waiters int
-	cancel  _context.CancelFunc
-}
-
-// errReadCancelled is what calls get from a read that failed because it was cancelled,
-// which happens once no call is waiting for it. They started waiting after that and didn't
-// cancel it, so they don't get a context error.
-var errReadCancelled = errors.New("the model read was cancelled while no call was waiting for it")
-
-// failedByCancel reports whether a read failed because its context was cancelled, rather
-// than on its own, for example with a 401 that came before the cancellation. A request the
-// cancellation cut short fails with the context's error, possibly wrapped in a *url.Error.
-func failedByCancel(ctx _context.Context, err error) bool {
-	return ctx.Err() != nil && errors.Is(err, ctx.Err())
+	done  chan struct{}
+	value V
+	err   error
 }
 
 // modelReader reads a model and returns what the cache keeps for it.
@@ -69,25 +61,22 @@ func newModelCache[V any](capacity int) *modelCache[V] {
 		capacity: capacity,
 		order:    list.New(),
 		entries:  make(map[modelCacheKey]*list.Element),
-		reads:    make(map[modelCacheKey]*modelRead[V]),
+		reads:    make(map[modelReadKey]*modelRead[V]),
 	}
 }
 
-// lookup returns the cached value for key, or reads it with read. hit is true only if the
-// value was already cached: a call that waits for a read in flight is a miss. Every call
-// still waiting when a read ends gets its result, including its error, or errReadCancelled if
-// the read failed because it was cancelled. A call whose context ends first gets the
-// context's error.
+// lookup returns the key's cached model, or reads it with read. hit is true only if it was
+// cached. A call whose context ends first gets the context's error, and the read goes on.
 //
 // A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
-func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read modelReader[V]) (value V, hit bool, err error) {
+func (c *modelCache[V]) lookup(ctx _context.Context, key modelReadKey, read modelReader[V]) (value V, hit bool, err error) {
 	if c == nil {
 		value, err = read(ctx)
 		return value, false, err
 	}
 
 	c.mu.Lock()
-	if value, ok := c.cachedLocked(key); ok {
+	if value, ok := c.cachedLocked(key.modelCacheKey); ok {
 		c.mu.Unlock()
 		return value, true, nil
 	}
@@ -99,14 +88,12 @@ func (c *modelCache[V]) lookup(ctx _context.Context, key modelCacheKey, read mod
 	if !ok {
 		pending = c.startReadLocked(ctx, key, read)
 	}
-	pending.waiters++
 	c.mu.Unlock()
 
 	select {
 	case <-pending.done:
 		return pending.value, false, pending.err
 	case <-ctx.Done():
-		c.leave(pending)
 		return value, false, ctx.Err()
 	}
 }
@@ -121,11 +108,11 @@ func (c *modelCache[V]) cachedLocked(key modelCacheKey) (V, bool) {
 	return element.Value.(*modelCacheEntry[V]).value, true
 }
 
-// startReadLocked starts a read that outlives the caller's context, so a caller that stops
-// waiting doesn't fail the read for the others.
-func (c *modelCache[V]) startReadLocked(ctx _context.Context, key modelCacheKey, read modelReader[V]) *modelRead[V] {
-	readCtx, cancel := _context.WithCancel(_context.WithoutCancel(ctx))
-	pending := &modelRead[V]{done: make(chan struct{}), cancel: cancel}
+// startReadLocked starts a read that ignores the caller's cancellation but keeps its
+// values, like a trace.
+func (c *modelCache[V]) startReadLocked(ctx _context.Context, key modelReadKey, read modelReader[V]) *modelRead[V] {
+	readCtx, cancel := _context.WithTimeout(_context.WithoutCancel(ctx), modelReadTimeout)
+	pending := &modelRead[V]{done: make(chan struct{})}
 	c.reads[key] = pending
 	go func() {
 		defer cancel()
@@ -134,19 +121,14 @@ func (c *modelCache[V]) startReadLocked(ctx _context.Context, key modelCacheKey,
 	return pending
 }
 
-func (c *modelCache[V]) run(ctx _context.Context, key modelCacheKey, pending *modelRead[V], read modelReader[V]) {
+func (c *modelCache[V]) run(ctx _context.Context, key modelReadKey, pending *modelRead[V], read modelReader[V]) {
 	value, err := safeRead(ctx, read)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.reads, key)
-	switch {
-	case err == nil:
-		c.storeLocked(key, value)
-	case failedByCancel(ctx, err):
-		// Every call that was waiting had left. Any call waiting now came in after that. A
-		// read that failed on its own keeps its error, so a 401 still fails the call.
-		err = errReadCancelled
+	if err == nil {
+		c.storeLocked(key.modelCacheKey, value)
 	}
 	pending.value, pending.err = value, err
 	close(pending.done)
@@ -163,20 +145,13 @@ func safeRead[V any](ctx _context.Context, read modelReader[V]) (value V, err er
 	return read(ctx)
 }
 
-// leave stops waiting for a read, and cancels its context if no one else is waiting. The
-// read stays registered until it returns.
-func (c *modelCache[V]) leave(pending *modelRead[V]) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pending.waiters--
-	if pending.waiters == 0 {
-		pending.cancel()
-	}
-}
-
-// storeLocked adds a model that isn't cached yet. A read starts only when the model isn't
-// cached, and only one read per model runs at a time, so it can't be cached already.
+// storeLocked adds a model. Reads with other Authorization headers can run at the same
+// time, so another one may have added it already.
 func (c *modelCache[V]) storeLocked(key modelCacheKey, value V) {
+	if element, ok := c.entries[key]; ok {
+		c.order.MoveToFront(element)
+		return
+	}
 	c.entries[key] = c.order.PushFront(&modelCacheEntry[V]{key: key, value: value})
 	for c.order.Len() > c.capacity {
 		oldest := c.order.Back()
