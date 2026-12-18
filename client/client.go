@@ -2254,7 +2254,7 @@ func (client *OpenFgaClient) ClientBatchCheckExecute(request SdkClientBatchCheck
 	maxParallelReqs := int(DEFAULT_MAX_METHOD_PARALLEL_REQS)
 	if request.GetOptions() != nil {
 		requestOptions = request.GetOptions().RequestOptions
-		if request.GetOptions().MaxParallelRequests != nil {
+		if request.GetOptions().MaxParallelRequests != nil && *request.GetOptions().MaxParallelRequests > 0 {
 			maxParallelReqs = int(*request.GetOptions().MaxParallelRequests)
 		}
 	}
@@ -2407,12 +2407,12 @@ func (client *OpenFgaClient) BatchCheckExecute(request SdkClientBatchCheckReques
 	}
 
 	maxParallelRequests := DEFAULT_MAX_METHOD_PARALLEL_REQS
-	if options.MaxParallelRequests != nil {
+	if options.MaxParallelRequests != nil && *options.MaxParallelRequests > 0 {
 		maxParallelRequests = *options.MaxParallelRequests
 	}
 
 	maxBatchSize := int32(constants.ClientMaxBatchSize)
-	if options.MaxBatchSize != nil {
+	if options.MaxBatchSize != nil && *options.MaxBatchSize > 0 {
 		maxBatchSize = *options.MaxBatchSize
 	}
 
