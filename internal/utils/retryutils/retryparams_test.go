@@ -55,11 +55,22 @@ func TestValidateMinWaitInMs(t *testing.T) {
 }
 
 func TestValidateMinWaitInMsWithoutRetries(t *testing.T) {
-	for _, minWaitInMs := range []int{0, -1} {
-		params := RetryParams{MaxRetry: 0, MinWaitInMs: minWaitInMs}
-		if err := params.Validate(); err != nil {
-			t.Fatalf("MinWaitInMs %d with MaxRetry 0: expected no error, got %v", minWaitInMs, err)
-		}
+	t.Parallel()
+	tests := []struct {
+		name        string
+		minWaitInMs int
+	}{
+		{name: "MinWaitInMs equal to 0", minWaitInMs: 0},
+		{name: "MinWaitInMs less than 0", minWaitInMs: -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			params := RetryParams{MaxRetry: 0, MinWaitInMs: tc.minWaitInMs}
+			if err := params.Validate(); err != nil {
+				t.Fatalf("Expected no error with MaxRetry 0, got %v", err)
+			}
+		})
 	}
 }
 
