@@ -1226,24 +1226,43 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestTimesOut(t *tes
 	}
 }
 
-// liveModelReads counts the goroutines running a model cache read.
-func liveModelReads() int {
+// goroutines returns the stack of every goroutine.
+func goroutines() []string {
 	stacks := make([]byte, 1<<20)
 	for {
 		n := runtime.Stack(stacks, true)
 		if n < len(stacks) {
-			stacks = stacks[:n]
-			break
+			return strings.Split(string(stacks[:n]), "\n\n")
 		}
 		stacks = make([]byte, 2*len(stacks))
 	}
+}
+
+// liveModelReads counts the goroutines running a model cache read.
+func liveModelReads() int {
 	reads := 0
-	for _, goroutine := range strings.Split(string(stacks), "\n\n") {
+	for _, goroutine := range goroutines() {
 		if strings.Contains(goroutine, "client.(*modelCache[...]).run(") {
 			reads++
 		}
 	}
 	return reads
+}
+
+// waitForCallsWaitingForAModelRead returns once n calls wait in lookup for a read in flight.
+// The BatchCheck merge tests don't run in parallel, so no other test's calls are counted.
+func waitForCallsWaitingForAModelRead(t *testing.T, n int) {
+	t.Helper()
+	waitFor(t, fmt.Sprintf("%d calls to wait for a model read", n), func() bool {
+		waiting := 0
+		for _, goroutine := range goroutines() {
+			header, _, _ := strings.Cut(goroutine, "\n")
+			if strings.Contains(header, "[select") && strings.Contains(goroutine, "client.(*modelCache[...]).lookup(") {
+				waiting++
+			}
+		}
+		return waiting == n
+	})
 }
 
 // waitForNoModelReads returns once no goroutine runs a model cache read, or fails the test
@@ -1300,9 +1319,9 @@ func TestBatchCheckMerge_OneModelReadWhileTheTokenIssuerStalls(t *testing.T) {
 	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
 }
 
-// A call that waits for a read another call started gets the read's own answer, even after
-// that call left: a 401 or 403 still fails it before anything is sent.
-func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *testing.T) {
+// The call that started a read that fails the call fails with its error. A call that shared
+// the read sends its checks unmerged, so its own credentials decide, as with the option off.
+func TestBatchCheckMerge_ACallThatSharedAReadThatFailsTheCallSendsUnmerged(t *testing.T) {
 	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newFakeFgaServer(t)
@@ -1313,33 +1332,94 @@ func TestBatchCheckMerge_ACallThatJoinsAReadItsCallerLeftGetsTheReadsAnswer(t *t
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			left := make(chan error, 1)
-			go func() {
-				_, err := mergedBatchCheckContext(ctx, client, mergeTestChecks(), BatchCheckOptions{})
-				left <- err
-			}()
-			waitFor(t, "the model read to reach the server", func() bool { return server.modelReadCount() == 1 })
-			cancel()
-			require.ErrorIs(t, <-left, context.Canceled)
-
-			// The read is held, so this call most likely waits for it. If it comes in after
-			// the read returns, it reads again, since a failure that fails the call isn't
-			// remembered, and gets the same answer.
-			joined := make(chan error, 1)
+			first := make(chan error, 1)
 			go func() {
 				_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
-				joined <- err
+				first <- err
 			}()
+			waitForModelRead(t, client.modelCache, mergeReadKey)
+			second := make(chan *fgaSdk.BatchCheckResponse, 1)
+			go func() {
+				response, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+				assert.NoError(t, err)
+				second <- response
+			}()
+			waitForCallsWaitingForAModelRead(t, 2)
 			release()
 
-			tc.check(t, <-joined)
-			assert.LessOrEqual(t, server.modelReadCount(), 2)
-			assert.Equal(t, 0, server.batchRequestCount())
+			tc.check(t, <-first)
+			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, <-second))
+			assert.Equal(t, 1, server.modelReadCount())
+			assert.Equal(t, unmergedSent, server.sentChecks(t))
 			assert.Empty(t, logs.warnings())
-			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
+				telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(tc.status),
+			})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			assert.Empty(t, client.modelCache.failures)
 		})
 	}
+}
+
+// Credentials can be in a header other than Authorization, so calls with different ones can
+// share a read. A call with a good key that shares a read with a bad key's 401 isn't failed.
+func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testing.T) {
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	server := newFakeFgaServer(t)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") == "good" {
+			server.handle(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			server.mu.Lock()
+			server.modelReads = append(server.modelReads, recordedRequest{path: r.URL.Path, header: r.Header.Clone()})
+			server.mu.Unlock()
+			<-gate
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"bad key"}`))
+	}))
+	t.Cleanup(api.Close)
+	client := newMergeTestClient(t, api.URL)
+	logs := recordLogs(t)
+	meter := recordMetrics(t, client)
+	withKey := func(key string) BatchCheckOptions {
+		return BatchCheckOptions{RequestOptions: RequestOptions{Headers: map[string]string{"X-Api-Key": key}}}
+	}
+
+	bad := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheck(client, mergeTestChecks(), withKey("bad"))
+		bad <- err
+	}()
+	waitForModelRead(t, client.modelCache, mergeReadKey)
+	good := make(chan error, 1)
+	go func() {
+		_, err := mergedBatchCheck(client, mergeTestChecks(), withKey("good"))
+		good <- err
+	}()
+	waitForCallsWaitingForAModelRead(t, 2)
+	release()
+
+	var auth fgaSdk.FgaApiAuthenticationError
+	require.ErrorAs(t, <-bad, &auth)
+	require.NoError(t, <-good)
+	assert.Equal(t, 1, server.modelReadCount(), "the good call shared the bad call's read")
+	assert.Equal(t, unmergedSent, server.sentChecks(t))
+	assert.Empty(t, logs.warnings())
+	assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
+		telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "401",
+	})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+
+	// Nothing was remembered: the next good call reads the model and merges.
+	_, err := mergedBatchCheck(client, mergeTestChecks(), withKey("good"))
+	require.NoError(t, err)
+	assert.Equal(t, 2, server.modelReadCount())
+	assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
 }
 
 // A call that waits for a read that gets no token, after the call that started it left,

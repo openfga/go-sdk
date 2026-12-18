@@ -80,39 +80,40 @@ func newModelCache[V any](capacity int, failureTTL func(error) time.Duration) *m
 }
 
 // lookup returns the key's cached model, or reads it with read. hit is true only if it was
-// cached. A call whose context ends first gets the context's error, and the read goes on.
+// cached, and started only if this call started the read. A call whose context ends first
+// gets the context's error, and the read goes on.
 //
 // A nil cache reads every time, so a client that wasn't built with NewSdkClient still works.
-func (c *modelCache[V]) lookup(ctx _context.Context, key modelReadKey, read modelReader[V]) (value V, hit bool, err error) {
+func (c *modelCache[V]) lookup(ctx _context.Context, key modelReadKey, read modelReader[V]) (value V, hit, started bool, err error) {
 	if c == nil {
 		value, err = read(ctx)
-		return value, false, err
+		return value, false, true, err
 	}
 
 	c.mu.Lock()
 	if value, ok := c.cachedLocked(key.modelCacheKey); ok {
 		c.mu.Unlock()
-		return value, true, nil
+		return value, true, false, nil
 	}
 	if failure, ok := c.failures[key]; ok && c.now().Before(failure.expires) {
 		c.mu.Unlock()
-		return value, false, failure.err
+		return value, false, false, failure.err
 	}
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return value, false, err
+		return value, false, false, err
 	}
-	pending, ok := c.reads[key]
-	if !ok {
+	pending, joined := c.reads[key]
+	if !joined {
 		pending = c.startReadLocked(ctx, key, read)
 	}
 	c.mu.Unlock()
 
 	select {
 	case <-pending.done:
-		return pending.value, false, pending.err
+		return pending.value, false, !joined, pending.err
 	case <-ctx.Done():
-		return value, false, ctx.Err()
+		return value, false, !joined, ctx.Err()
 	}
 }
 

@@ -114,7 +114,7 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 	// outlive this call, so it gets its own copy of the headers.
 	headers = maps.Clone(headers)
 	readKey := modelReadKey{modelCacheKey: key, authorization: authorizationHeader(headers)}
-	aliases, hit, err := client.modelCache.lookup(ctx, readKey, func(readCtx _context.Context) (*equivalentchecks.Aliases, error) {
+	aliases, hit, started, err := client.modelCache.lookup(ctx, readKey, func(readCtx _context.Context) (*equivalentchecks.Aliases, error) {
 		return client.loadModelAliases(readCtx, key, headers)
 	})
 	metrics.modelCacheLookup(ctx, hit)
@@ -137,9 +137,11 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 		// BatchCheck requests the token again with the client's retries, as with the option
 		// off, and fails with the token error if it can't get one.
 		groups = unmergedGroups(checks)
-	case errors.As(err, &failed):
+	case started && errors.As(err, &failed):
 		return nil, failed.err
 	default:
+		// This includes a read another call started that failed with that call's
+		// credentials: this call's own credentials decide, as with the option off.
 		groups = unmergedGroups(checks)
 		metrics.fallback(ctx, responseStatusCode(err))
 	}
@@ -210,14 +212,18 @@ func (e noToken) Error() string {
 	return e.err.Error()
 }
 
-// failedCall is a model read that fails the call. The call returns err, as it would with the
-// option off.
+// failedCall is a model read that fails the call that started it, which returns err as it
+// would with the option off. Calls that shared the read send their checks unmerged.
 type failedCall struct {
 	err error
 }
 
 func (e failedCall) Error() string {
 	return e.err.Error()
+}
+
+func (e failedCall) Unwrap() error {
+	return e.err
 }
 
 // modelReadFailsCall reports whether a failed model read fails the call: on a 401 or 403,
