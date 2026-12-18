@@ -2457,9 +2457,9 @@ func (client *OpenFgaClient) BatchCheckExecute(request SdkClientBatchCheckReques
  * options.MaxParallelRequests requests in flight. It returns the results of every chunk, keyed by
  * correlation ID, or the errors of every request that failed, joined.
  *
- * It also returns how many of the checks were in requests the FGA API answered, with results or
- * an HTTP error, also when it returns an error. A request that got no response, because of a
- * network error, a failed token request or a cancelled context, doesn't count.
+ * It also returns how many of the checks were in requests whose last attempt got an HTTP response
+ * from the API (results or an HTTP error), also when it returns an error. So a 500 and then a
+ * network error on the retry counts nothing, but a 500 and then a cancel before the retry counts.
  */
 func (client *OpenFgaClient) sendBatchChecks(ctx _context.Context, storeId string, authorizationModelId *string, checks []ClientBatchCheckItem, options *BatchCheckOptions) (map[string]fgaSdk.BatchCheckSingleResult, int, error) {
 	maxParallelRequests := DEFAULT_MAX_METHOD_PARALLEL_REQS
@@ -2519,7 +2519,7 @@ func newBatchCheckResponse(results map[string]fgaSdk.BatchCheckSingleResult) *fg
  * @param body fgaSdk.BatchCheckRequest - the request body
  * @param options *BatchCheckOptions - options for the request
  * @return *fgaSdk.BatchCheckResponse
- * @return bool - whether the API answered the request, with results or an HTTP error
+ * @return bool - whether the request's last attempt got an HTTP response from the API
  */
 func (client *OpenFgaClient) singleBatchCheck(ctx _context.Context, storeId string, body fgaSdk.BatchCheckRequest, options *BatchCheckOptions) (*fgaSdk.BatchCheckResponse, bool, error) {
 	req := client.OpenFgaApi.

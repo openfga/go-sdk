@@ -49,6 +49,8 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		tokenfailure.Mark(req.Context())
 		return nil, &TokenError{Err: err}
 	}
+	// A retry that gets a token clears a failure an earlier attempt recorded.
+	tokenfailure.Clear(req.Context())
 
 	req2 := cloneRequest(req) // per RoundTripper contract
 	token.SetAuthHeader(req2)
@@ -58,15 +60,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base().RoundTrip(req2)
 }
 
-// TokenError is returned by Transport when its Source can't return a token,
-// for example because the token request failed. The request itself was not
-// sent. Err is the error from the Source, such as a *RetrieveError, and
-// errors.As and errors.Is see through to it. Error returns Err's message
-// unchanged.
+// TokenError is returned by Transport, without sending the request, when its Source fails.
+// Use errors.As to reach Err, such as a *RetrieveError: a direct type assertion won't match.
 type TokenError struct {
 	Err error
 }
 
+// Error returns Err's message unchanged.
 func (e *TokenError) Error() string {
 	return e.Err.Error()
 }
@@ -75,14 +75,14 @@ func (e *TokenError) Unwrap() error {
 	return e.Err
 }
 
-// Timeout reports whether the token request timed out, so (*url.Error).Timeout and
-// os.IsTimeout give the same answer as for the Source's own error.
+// Timeout reports whether Err or any error it wraps is a timeout. (*url.Error).Timeout and
+// os.IsTimeout use it, so a Source error that wraps a timeout with %w counts as one.
 func (e *TokenError) Timeout() bool {
 	var timeout interface{ Timeout() bool }
 	return errors.As(e.Err, &timeout) && timeout.Timeout()
 }
 
-// Temporary forwards to the Source's error, like Timeout.
+// Temporary reports whether Err or any error it wraps is temporary, like Timeout.
 func (e *TokenError) Temporary() bool {
 	var temporary interface{ Temporary() bool }
 	return errors.As(e.Err, &temporary) && temporary.Temporary()

@@ -19,7 +19,8 @@ func (r *RetryParams) Validate() error {
 
 	}
 
-	if r.MinWaitInMs <= 0 {
+	// Without retries there's no wait, so MinWaitInMs isn't checked.
+	if r.MaxRetry > 0 && r.MinWaitInMs <= 0 {
 		return fmt.Errorf("minWaitInMs must be greater than 0")
 	}
 
