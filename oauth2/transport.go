@@ -7,6 +7,8 @@ package oauth2
 import (
 	"errors"
 	"net/http"
+
+	"github.com/openfga/go-sdk/internal/tokenfailure"
 )
 
 // Transport is an http.RoundTripper that makes OAuth 2.0 HTTP requests,
@@ -42,8 +44,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	token, err := t.Source.Token()
 	if err != nil {
-		return nil, err
+		// http.Client replaces this error when its Timeout fires, so the request's context
+		// records the failure too.
+		tokenfailure.Mark(req.Context())
+		return nil, &TokenError{Err: err}
 	}
+	// A retry that gets a token clears a failure an earlier attempt recorded.
+	tokenfailure.Clear(req.Context())
 
 	req2 := cloneRequest(req) // per RoundTripper contract
 	token.SetAuthHeader(req2)
@@ -51,6 +58,36 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// req.Body is assumed to be closed by the base RoundTripper.
 	reqBodyClosed = true
 	return t.base().RoundTrip(req2)
+}
+
+// TokenError is returned by Transport, without sending the request, when its Source fails.
+// Use errors.As to reach Err, such as a *RetrieveError: a direct type assertion won't match.
+type TokenError struct {
+	Err error
+}
+
+// Error returns Err's message unchanged.
+func (e *TokenError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *TokenError) Unwrap() error {
+	return e.Err
+}
+
+// Timeout reports whether the first error in Err's chain with a Timeout method, as errors.As
+// finds it, is a timeout. (*url.Error).Timeout and os.IsTimeout use it, so a Source error that
+// wraps a timeout with %w counts as one.
+func (e *TokenError) Timeout() bool {
+	var timeout interface{ Timeout() bool }
+	return errors.As(e.Err, &timeout) && timeout.Timeout()
+}
+
+// Temporary reports whether the first error in Err's chain with a Temporary method is temporary,
+// like Timeout.
+func (e *TokenError) Temporary() bool {
+	var temporary interface{ Temporary() bool }
+	return errors.As(e.Err, &temporary) && temporary.Temporary()
 }
 
 func (t *Transport) base() http.RoundTripper {
