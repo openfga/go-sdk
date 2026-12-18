@@ -317,6 +317,37 @@ func TestTransportMarksTokenFailuresOnTheRequestContext(t *testing.T) {
 	}
 }
 
+// flakyTokenSource fails its first Token call, then returns a token.
+type flakyTokenSource struct{ calls atomic.Int32 }
+
+func (s *flakyTokenSource) Token() (*Token, error) {
+	if s.calls.Add(1) == 1 {
+		return nil, errors.New("no token")
+	}
+	return &Token{AccessToken: "abc"}, nil
+}
+
+func TestTransportClearsTheMarkWhenARetryGetsAToken(t *testing.T) {
+	server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
+	defer server.Close()
+	client := &http.Client{Transport: &Transport{Source: &flakyTokenSource{}}}
+	ctx, marker := tokenfailure.WithMarker(context.Background())
+
+	for attempt, wantMarked := range []bool{true, false} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, _ := client.Do(req)
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		if got := marker.Marked(); got != wantMarked {
+			t.Errorf("attempt %d: Marked() = %v; want %v", attempt+1, got, wantMarked)
+		}
+	}
+}
+
 func TestTransportNilTokenSourceIsNotTokenError(t *testing.T) {
 	server := newMockServer(func(w http.ResponseWriter, r *http.Request) {})
 	defer server.Close()

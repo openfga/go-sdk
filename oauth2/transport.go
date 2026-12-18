@@ -49,6 +49,8 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		tokenfailure.Mark(req.Context())
 		return nil, &TokenError{Err: err}
 	}
+	// A retry that gets a token clears a failure an earlier attempt recorded.
+	tokenfailure.Clear(req.Context())
 
 	req2 := cloneRequest(req) // per RoundTripper contract
 	token.SetAuthHeader(req2)

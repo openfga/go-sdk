@@ -17,6 +17,7 @@ import (
 	"github.com/jarcoal/httpmock"
 	"github.com/openfga/go-sdk/credentials"
 	"github.com/openfga/go-sdk/internal/constants"
+	"github.com/openfga/go-sdk/internal/tokenfailure"
 	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
 )
@@ -166,6 +167,63 @@ func TestAPIExecutorTokenErrors(t *testing.T) {
 				t.Errorf("StatusCode = %d; want %d", retrieveErr.Response.StatusCode, tc.wantStatus)
 			}
 		})
+	}
+}
+
+// Not parallel, for the same reason as TestClientCredentialsEndToEndWithCustomClient.
+func TestAPIExecutorTokenFailureMarkerKeepsOnlyTheLastAttempt(t *testing.T) {
+	// The first token fetch fails: it tries two auth styles, and both get a 400, which isn't
+	// retried. The executor's retry then gets a token.
+	var tokenRequests atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tokenRequests.Add(1) <= 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer issuer.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal error"}`))
+	}))
+	defer api.Close()
+
+	configuration, err := NewConfiguration(Configuration{
+		ApiUrl: api.URL,
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "client-id",
+				ClientCredentialsClientSecret:   "client-secret",
+				ClientCredentialsApiTokenIssuer: issuer.URL,
+			},
+		},
+		HTTPClient:  &http.Client{Transport: &http.Transport{}},
+		RetryParams: &RetryParams{MaxRetry: 2, MinWaitInMs: 1},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create configuration: %v", err)
+	}
+
+	request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+		WithPathParameter("store_id", "01GXSB9YR785C4FYS3C0RTG7B2").
+		WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+		Build()
+	ctx, marker := tokenfailure.WithMarker(context.Background())
+	_, err = NewAPIClient(configuration).GetAPIExecutor().Execute(ctx, request)
+
+	var internalErr FgaApiInternalError
+	if !errors.As(err, &internalErr) {
+		t.Fatalf("errors.As(%v, FgaApiInternalError) = false; want true", err)
+	}
+	if tokenRequests.Load() != 3 {
+		t.Errorf("token requests = %d; want 3", tokenRequests.Load())
+	}
+	if marker.Marked() {
+		t.Errorf("Marked() = true after a retry got a token; want false")
 	}
 }
 

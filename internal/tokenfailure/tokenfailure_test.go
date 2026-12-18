@@ -49,3 +49,18 @@ func TestMark_IsSafeForConcurrentUse(t *testing.T) {
 
 	assert.True(t, marker.Marked())
 }
+
+func TestClear(t *testing.T) {
+	t.Parallel()
+
+	ctx, marker := WithMarker(context.Background())
+	Mark(ctx)
+	Clear(ctx)
+	assert.False(t, marker.Marked(), "getting a token clears an earlier failure")
+
+	Mark(ctx)
+	assert.True(t, marker.Marked(), "a later failure marks it again")
+
+	Clear(context.Background()) // no marker: nothing to clear
+	assert.True(t, marker.Marked())
+}
