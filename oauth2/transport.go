@@ -75,14 +75,16 @@ func (e *TokenError) Unwrap() error {
 	return e.Err
 }
 
-// Timeout reports whether Err or any error it wraps is a timeout. (*url.Error).Timeout and
-// os.IsTimeout use it, so a Source error that wraps a timeout with %w counts as one.
+// Timeout reports whether the first error in Err's chain with a Timeout method, as errors.As
+// finds it, is a timeout. (*url.Error).Timeout and os.IsTimeout use it, so a Source error that
+// wraps a timeout with %w counts as one.
 func (e *TokenError) Timeout() bool {
 	var timeout interface{ Timeout() bool }
 	return errors.As(e.Err, &timeout) && timeout.Timeout()
 }
 
-// Temporary reports whether Err or any error it wraps is temporary, like Timeout.
+// Temporary reports whether the first error in Err's chain with a Temporary method is temporary,
+// like Timeout.
 func (e *TokenError) Temporary() bool {
 	var temporary interface{ Temporary() bool }
 	return errors.As(e.Err, &temporary) && temporary.Temporary()
