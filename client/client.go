@@ -177,16 +177,15 @@ type BatchCheckOptions struct {
 	// the call's context ends, so later calls can use it.
 	//
 	// The call fails before anything is sent if the store or model doesn't exist, or the model
-	// read can't get an access token after the token request's retries, as it would with the
-	// option off. Calls that shared that read send their checks unmerged instead. Neither is
-	// remembered, so the next call reads the model. If the model read fails for another
-	// reason, like a 401, a 403, a 429, a 5xx, a timeout or a network error, the checks are
-	// sent unmerged and, if Debug is on, the reason is logged with the log package. The model
-	// read isn't retried.
-	// Calls with the same Authorization header then send unmerged without reading the model:
-	// for 5 minutes after a 401 or 403, else for the response's Retry-After, up to 60
-	// seconds, or for 1 second without one. If the call's context ends before the model is
-	// read, the call returns the context's error and sends nothing.
+	// read can't get an access token, as it would with the option off. Calls that shared that
+	// read send their checks unmerged instead. Neither is remembered, so the next call reads
+	// the model. If the model read fails for another reason, like a 401, a 403, a 429, a 5xx,
+	// a timeout or a network error, the checks are sent unmerged and, if Debug is on, the
+	// reason is logged with the log package. The model read isn't retried. Calls with the same
+	// Authorization header then send unmerged without reading the model: for 5 minutes after a
+	// 401 or 403, else for the response's Retry-After, up to 60 seconds, or for 1 second
+	// without one. If the call's context ends before the model is read, the call returns the
+	// context's error and sends nothing.
 	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 

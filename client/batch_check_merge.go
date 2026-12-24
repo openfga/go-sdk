@@ -172,7 +172,7 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	case err == nil:
 		return newModelAliases(response.AuthorizationModel)
 	case tokenFailure.Marked():
-		// The token client has retried it. BatchCheck would fail the same way with the option off.
+		// BatchCheck would fail the same way with the option off, without retrying the request.
 		return nil, failedCall{err: err}
 	case isFgaApiError(executorResponse, err, []int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden}, nil):
 		// Matched on the response's status, which is there even if its body couldn't be read.
