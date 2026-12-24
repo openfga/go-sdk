@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/jarcoal/httpmock v1.4.2
-	github.com/openfga/language/pkg/go/utils/equivalentchecks v0.0.0-20261218042922-7d4e8f574972
+	github.com/openfga/language/pkg/go/utils/equivalentchecks v0.0.0-20261224014247-9522224ad01b
 	github.com/sourcegraph/conc v0.3.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/otel v1.48.0
