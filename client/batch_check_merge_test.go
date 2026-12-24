@@ -490,7 +490,7 @@ func newFallbackServerAndClient(t *testing.T, tc fallbackCase, options ...mergeC
 func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 	for _, tc := range fallbackCases {
 		t.Run(tc.name, func(t *testing.T) {
-			server, client := newFallbackServerAndClient(t, tc)
+			server, client := newFallbackServerAndClient(t, tc, withDebug())
 			client.modelCache.now = newTestClock().Now // the failure stays remembered
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
@@ -510,19 +510,19 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheModelCannotBeRead(t *testing.T) {
 				assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
 			}
 
-			// One warning per failed read, with the store, model and status.
-			warnings := logs.warnings()
-			require.Len(t, warnings, 1)
-			for _, warning := range warnings {
-				assert.Equal(t, "merge_equivalent_checks: couldn't read the authorization model. Sending checks unmerged.", warning["msg"])
-				assert.Equal(t, mergeStoreId, warning["store_id"])
-				assert.Equal(t, mergeModelId, warning["authorization_model_id"])
+			// One log line per failed read, with the store, model and status.
+			logged := logs.fallbackLogs()
+			require.Len(t, logged, 1)
+			for _, line := range logged {
+				assert.Equal(t, "merge_equivalent_checks: couldn't read the authorization model. Sending checks unmerged.", line["msg"])
+				assert.Equal(t, mergeStoreId, line["store_id"])
+				assert.Equal(t, mergeModelId, line["authorization_model_id"])
 				if tc.wantStatus != "" {
-					assert.Equal(t, tc.wantStatus, warning["status"])
+					assert.Equal(t, tc.wantStatus, line["status"])
 				} else {
-					assert.NotContains(t, warning, "status")
+					assert.NotContains(t, line, "status")
 				}
-				assert.Contains(t, warning["error"], tc.wantInError)
+				assert.Contains(t, line["error"], tc.wantInError)
 			}
 
 			fallbacks := meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK)
@@ -542,7 +542,6 @@ func TestBatchCheckMerge_DoesNotRetryTheModelRead(t *testing.T) {
 	for _, tc := range fallbackCases[:3] {
 		t.Run(tc.name, func(t *testing.T) {
 			server, client := newFallbackServerAndClient(t, tc, withRetries(3))
-			recordLogs(t)
 			// The first BatchCheck request is rate limited, and retried with the client's settings.
 			server.batchStatus = func(n int) int {
 				if n == 1 {
@@ -574,7 +573,6 @@ func TestBatchCheckMerge_DoesNotRetryAModelReadThatFailsInTransit(t *testing.T) 
 	})
 	server := newFakeFgaServer(t)
 	client := newMergeTestClient(t, server.server.URL, withRetries(3), withTransport(counting))
-	recordLogs(t)
 
 	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
 
@@ -602,7 +600,7 @@ func TestBatchCheckMerge_RemembersAFailedModelReadForItsRetryAfter(t *testing.T)
 			server.modelStatus = tc.status
 			server.modelBody = `{"code":"internal_error","message":"busy"}`
 			server.modelRetryAfter = tc.retryAfter
-			client := newMergeTestClient(t, server.server.URL)
+			client := newMergeTestClient(t, server.server.URL, withDebug())
 			clock := newTestClock()
 			client.modelCache.now = clock.Now
 			logs := recordLogs(t)
@@ -627,7 +625,7 @@ func TestBatchCheckMerge_RemembersAFailedModelReadForItsRetryAfter(t *testing.T)
 			assert.Equal(t, 2, server.modelReadCount())
 
 			assert.Equal(t, append(append(append([]sentCheck{}, unmergedSent...), unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
-			assert.Len(t, logs.warnings(), 1, "one warning per failed read")
+			assert.Len(t, logs.fallbackLogs(), 1, "one log line per failed read")
 			fallback := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(tc.status)})}
 			assert.Equal(t, []counterAdd{fallback, fallback}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 			miss := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT: "miss"})}
@@ -674,7 +672,7 @@ func TestBatchCheckMerge_MergesAContextBuiltFromSharedReferences(t *testing.T) {
 
 func TestBatchCheckMerge_SendsUnmergedWhenGroupingFails(t *testing.T) {
 	server := newFakeFgaServer(t)
-	client := newMergeTestClient(t, server.server.URL)
+	client := newMergeTestClient(t, server.server.URL, withDebug())
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 	// Resolve panics on nil aliases. Nothing else in the cache would make it fail.
@@ -688,11 +686,52 @@ func TestBatchCheckMerge_SendsUnmergedWhenGroupingFails(t *testing.T) {
 	assert.Equal(t, 0, server.modelReadCount())
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
 	assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
-	warnings := logs.warnings()
-	require.Len(t, warnings, 1)
-	assert.Equal(t, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.", warnings[0]["msg"])
-	assert.Contains(t, warnings[0]["error"], "panicked")
+	logged := logs.fallbackLogs()
+	require.Len(t, logged, 1)
+	assert.Equal(t, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.", logged[0]["msg"])
+	assert.Contains(t, logged[0]["error"], "panicked")
 	assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+}
+
+// Why checks are sent unmerged is logged only with the client's Debug on.
+func TestBatchCheckMerge_LogsAFallbackOnlyWithDebugOn(t *testing.T) {
+	for _, debug := range []bool{false, true} {
+		t.Run(fmt.Sprintf("debug %v", debug), func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = http.StatusTooManyRequests
+			server.modelBody = `{"code":"rate_limit_exceeded","message":"slow down"}`
+			var options []mergeClientOption
+			if debug {
+				options = append(options, withDebug())
+			}
+			client := newMergeTestClient(t, server.server.URL, options...)
+			logs := recordLogs(t)
+
+			// A model read that fails, then checks that can't be grouped: Resolve panics on nil
+			// aliases.
+			_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+			client.modelCache.mu.Lock()
+			client.modelCache.storeLocked(modelCacheKey{mergeStoreId, mergeModelId}, nil)
+			client.modelCache.mu.Unlock()
+			_, err = mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+			require.NoError(t, err)
+
+			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), unmergedSent...), server.sentChecks(t))
+			if !debug {
+				assert.Empty(t, logs.all())
+				return
+			}
+			assert.Regexp(t, `merge_equivalent_checks: couldn't read the authorization model\. Sending checks unmerged\. `+
+				`store_id=`+mergeStoreId+` authorization_model_id=`+mergeModelId+` status=429 error=.*slow down`, logs.all())
+			assert.Regexp(t, `merge_equivalent_checks: couldn't group the checks\. Sending checks unmerged\. `+
+				`store_id=`+mergeStoreId+` authorization_model_id=`+mergeModelId+` error=equivalentchecks\.Resolve panicked`, logs.all())
+			logged := logs.fallbackLogs()
+			require.Len(t, logged, 2)
+			assert.Equal(t, "429", logged[0]["status"])
+			assert.NotContains(t, logged[1], "status")
+		})
+	}
 }
 
 type structContext struct{ Region string }
@@ -781,7 +820,7 @@ func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testi
 			server := newFakeFgaServer(t)
 			server.modelStatus = tc.status
 			server.modelBody = tc.body
-			client := newMergeTestClient(t, server.server.URL, withRetries(3))
+			client := newMergeTestClient(t, server.server.URL, withRetries(3), withDebug())
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
@@ -793,7 +832,7 @@ func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testi
 
 			assert.Equal(t, 2, server.modelReadCount())
 			assert.Equal(t, 0, server.batchRequestCount())
-			assert.Empty(t, logs.warnings())
+			assert.Empty(t, logs.fallbackLogs())
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 			// Nothing is sent, so neither count changes.
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
@@ -820,7 +859,13 @@ func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
 			server.modelStatus = tc.status
 			server.modelBody = `{"code":"error"`
 			server.modelBodyCut = true
-			client := newMergeTestClient(t, server.server.URL)
+			// With Debug on, the SDK dumps each response, which reads the body first and
+			// returns its error without the status. So Debug is on only to check the log.
+			var options []mergeClientOption
+			if !tc.failsCall {
+				options = append(options, withDebug())
+			}
+			client := newMergeTestClient(t, server.server.URL, options...)
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
@@ -833,16 +878,15 @@ func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 				assert.False(t, errors.As(err, &failedCall{}), "the call returns the read's own error")
 				assert.Equal(t, 0, server.batchRequestCount())
-				assert.Empty(t, logs.warnings())
 				assert.Empty(t, fallbacks)
 				return
 			}
 			// Like a network error: the error has no status.
 			require.NoError(t, err)
 			assert.Equal(t, unmergedSent, server.sentChecks(t))
-			warnings := logs.warnings()
-			require.Len(t, warnings, 1)
-			assert.NotContains(t, warnings[0], "status")
+			logged := logs.fallbackLogs()
+			require.Len(t, logged, 1)
+			assert.NotContains(t, logged[0], "status")
 			assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, fallbacks)
 		})
 	}
@@ -851,7 +895,7 @@ func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
 func TestBatchCheckMerge_ACancelledCallReturnsTheContextError(t *testing.T) {
 	server := newFakeFgaServer(t)
 	release := server.gateModelReads(t)
-	client := newMergeTestClient(t, server.server.URL)
+	client := newMergeTestClient(t, server.server.URL, withDebug())
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 
@@ -868,7 +912,7 @@ func TestBatchCheckMerge_ACancelledCallReturnsTheContextError(t *testing.T) {
 	release()
 	waitForNoRead(t, client.modelCache, mergeReadKey)
 	assert.Equal(t, 0, server.batchRequestCount())
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED))
 }
@@ -912,7 +956,7 @@ func TestBatchCheckMerge_ACallThatGivesUpStillFillsTheCache(t *testing.T) {
 
 func TestBatchCheckMerge_ACallWithADoneContextCountsNothing(t *testing.T) {
 	server := newFakeFgaServer(t)
-	client := newMergeTestClient(t, server.server.URL)
+	client := newMergeTestClient(t, server.server.URL, withDebug())
 	meter := recordMetrics(t, client)
 	logs := recordLogs(t)
 	_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
@@ -931,7 +975,7 @@ func TestBatchCheckMerge_ACallWithADoneContextCountsNothing(t *testing.T) {
 	lookups := meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP)
 	require.Len(t, lookups, 2)
 	assert.Equal(t, "hit", lookups[1].attrs[telemetry.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT])
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 }
 
 // fakeIssuer is an OAuth2 token issuer.
@@ -1009,7 +1053,7 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestFails(t *testin
 				if issuerURL == "" {
 					issuerURL = newFakeIssuer(t, tc.respond).server.URL
 				}
-				client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuerURL), withRetries(1))
+				client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuerURL), withRetries(1), withDebug())
 				logs := recordLogs(t)
 				meter := recordMetrics(t, client)
 
@@ -1029,7 +1073,7 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestFails(t *testin
 				}
 				assert.Equal(t, 0, server.modelReadCount(), "merge=%v", merge)
 				assert.Equal(t, 0, server.batchRequestCount(), "merge=%v", merge)
-				assert.Empty(t, logs.warnings())
+				assert.Empty(t, logs.fallbackLogs())
 				assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 				if merge {
 					assert.Len(t, client.modelCache.failures, 1, "the token failure is remembered")
@@ -1055,7 +1099,7 @@ func TestBatchCheckMerge_RemembersATokenFailureBriefly(t *testing.T) {
 
 	server := newFakeFgaServer(t)
 	issuer := newFakeIssuer(t, issuerStatus(http.StatusTooManyRequests))
-	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withDebug())
 	clock := newTestClock()
 	client.modelCache.now = clock.Now
 	logs := recordLogs(t)
@@ -1080,7 +1124,7 @@ func TestBatchCheckMerge_RemembersATokenFailureBriefly(t *testing.T) {
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
 
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 	miss := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT: "miss"})}
 	assert.Equal(t, []counterAdd{miss, miss, miss}, meter.adds(telemetry.METRIC_COUNTER_MODEL_CACHE_LOOKUP))
@@ -1102,7 +1146,7 @@ func TestBatchCheckMerge_ATransientTokenFailureDoesNotFailTheCall(t *testing.T) 
 				issueToken(3600)(w)
 			})
 			server := newFakeFgaServer(t)
-			client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withRetries(2))
+			client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withRetries(2), withDebug())
 			clock := newTestClock()
 			client.modelCache.now = clock.Now
 			logs := recordLogs(t)
@@ -1117,7 +1161,7 @@ func TestBatchCheckMerge_ATransientTokenFailureDoesNotFailTheCall(t *testing.T) 
 			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, response))
 			assert.Equal(t, unmergedSent, server.sentChecks(t))
 			assert.Equal(t, 0, server.modelReadCount())
-			assert.Empty(t, logs.warnings())
+			assert.Empty(t, logs.fallbackLogs())
 			assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 			if !merge {
 				return
@@ -1139,7 +1183,7 @@ type tokenFailureRun struct {
 	issuerRequests int32
 	modelReads     int
 	batchRequests  int
-	warnings       int
+	logged         int
 	fallbacks      int
 }
 
@@ -1175,7 +1219,7 @@ func runWithFailingIssuer(t *testing.T, merge bool, handle issuerHandler, option
 
 	server := newFakeFgaServer(t)
 	options = append([]mergeClientOption{withTokenIssuer(issuer.URL)}, options...)
-	client := newMergeTestClient(t, server.server.URL, append(options, countIssuerRequests)...)
+	client := newMergeTestClient(t, server.server.URL, append(options, countIssuerRequests, withDebug())...)
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 
@@ -1189,7 +1233,7 @@ func runWithFailingIssuer(t *testing.T, merge bool, handle issuerHandler, option
 		issuerRequests: issuerRequests.Load(),
 		modelReads:     server.modelReadCount(),
 		batchRequests:  server.batchRequestCount(),
-		warnings:       len(logs.warnings()),
+		logged:         len(logs.fallbackLogs()),
 		fallbacks:      len(meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK)),
 	}
 }
@@ -1244,7 +1288,7 @@ func TestBatchCheckMerge_FailsLikeTheOptionOffWhenTheTokenRequestTimesOut(t *tes
 				assert.False(t, errors.As(run.err, &tokenErr), "%s: http.Client dropped the TokenError", name)
 				assert.Equal(t, 0, run.modelReads, name)
 				assert.Equal(t, 0, run.batchRequests, name)
-				assert.Equal(t, 0, run.warnings, name)
+				assert.Equal(t, 0, run.logged, name)
 				assert.Equal(t, 0, run.fallbacks, name)
 			}
 			assert.Equal(t, tc.issuerRequests, off.issuerRequests)
@@ -1324,7 +1368,6 @@ func TestBatchCheckMerge_OneModelReadWhileTheTokenIssuerStalls(t *testing.T) {
 	t.Cleanup(recoverIssuer) // runs first, so the issuer's handler can return
 	server := newFakeFgaServer(t)
 	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.URL))
-	recordLogs(t)
 
 	for range calls {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1358,7 +1401,7 @@ func TestBatchCheckMerge_ACallThatSharedAReadThatFailsTheCallSendsUnmerged(t *te
 			server.modelStatus = tc.status
 			server.modelBody = tc.body
 			release := server.gateModelReads(t)
-			client := newMergeTestClient(t, server.server.URL)
+			client := newMergeTestClient(t, server.server.URL, withDebug())
 			logs := recordLogs(t)
 			meter := recordMetrics(t, client)
 
@@ -1381,7 +1424,7 @@ func TestBatchCheckMerge_ACallThatSharedAReadThatFailsTheCallSendsUnmerged(t *te
 			assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, <-second))
 			assert.Equal(t, 1, server.modelReadCount())
 			assert.Equal(t, unmergedSent, server.sentChecks(t))
-			assert.Empty(t, logs.warnings())
+			assert.Empty(t, logs.fallbackLogs())
 			assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
 				telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(tc.status),
 			})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
@@ -1414,7 +1457,7 @@ func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testin
 		_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"bad key"}`))
 	}))
 	t.Cleanup(api.Close)
-	client := newMergeTestClient(t, api.URL)
+	client := newMergeTestClient(t, api.URL, withDebug())
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 	withKey := func(key string) BatchCheckOptions {
@@ -1440,7 +1483,7 @@ func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testin
 	require.NoError(t, <-good)
 	assert.Equal(t, 1, server.modelReadCount(), "the good call shared the bad call's read")
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 	assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
 		telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "401",
 	})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
@@ -1466,7 +1509,8 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 	t.Cleanup(issuer.Close)
 	t.Cleanup(answerIssuer) // runs first, so the issuer's handler can return
 	server := newFakeFgaServer(t)
-	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.URL))
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.URL), withDebug())
+	logs := recordLogs(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	left := make(chan error, 1)
@@ -1478,7 +1522,6 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 	cancel()
 	require.ErrorIs(t, <-left, context.Canceled)
 
-	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 	joined := make(chan error, 1)
 	go func() {
@@ -1493,7 +1536,7 @@ func TestBatchCheckMerge_ATokenFailureAfterTheCallerLeftFailsTheNextCall(t *test
 	require.ErrorAs(t, <-joined, &tokenErr)
 	assert.Equal(t, 0, server.modelReadCount())
 	assert.Equal(t, 0, server.batchRequestCount())
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 }
 
@@ -1549,7 +1592,7 @@ func TestBatchCheckMerge_TheNextCallWorksAfterAFailedTokenRequest(t *testing.T) 
 func TestBatchCheckMerge_FailsWhenTheModelReadCannotRenewTheToken(t *testing.T) {
 	server := newFakeFgaServer(t)
 	issuer := newFakeIssuer(t, issueToken(1))
-	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withDebug())
 	clock := newTestClock()
 	client.modelCache.now = clock.Now
 	logs := recordLogs(t)
@@ -1564,7 +1607,7 @@ func TestBatchCheckMerge_FailsWhenTheModelReadCannotRenewTheToken(t *testing.T) 
 	var tokenErr *oauth2.TokenError
 	require.ErrorAs(t, err, &tokenErr)
 	assert.Equal(t, 0, server.modelReadCount())
-	assert.Empty(t, logs.warnings())
+	assert.Empty(t, logs.fallbackLogs())
 	assert.Empty(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 
 	issuer.setResponse(issueToken(1))
@@ -1579,7 +1622,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheReadFailsAfterGettingAToken(t *test
 	server.modelStatus = http.StatusTooManyRequests
 	server.modelBody = `{"code":"rate_limit_exceeded","message":"slow down"}`
 	issuer := newFakeIssuer(t, issueToken(1))
-	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL))
+	client := newMergeTestClient(t, server.server.URL, withTokenIssuer(issuer.server.URL), withDebug())
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 
@@ -1589,7 +1632,7 @@ func TestBatchCheckMerge_SendsUnmergedWhenTheReadFailsAfterGettingAToken(t *test
 	assert.Equal(t, 1, server.modelReadCount())
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
 	assert.Len(t, response.GetResult(), 4)
-	assert.Len(t, logs.warnings(), 1)
+	assert.Len(t, logs.fallbackLogs(), 1)
 	assert.Len(t, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK), 1)
 }
 
@@ -1779,7 +1822,6 @@ func TestBatchCheckMerge_RecordsMetricsWithTheCallsContext(t *testing.T) {
 	server := newFakeFgaServer(t)
 	server.modelStatus = http.StatusTooManyRequests
 	client := newMergeTestClient(t, server.server.URL)
-	recordLogs(t)
 	meter := recordMetrics(t, client)
 	type key struct{}
 	ctx := context.WithValue(context.Background(), key{}, "call")
@@ -1952,7 +1994,6 @@ func TestBatchCheckMerge_WorksWithACustomMetricsImplementation(t *testing.T) {
 	server := newFakeFgaServer(t)
 	server.modelStatus = http.StatusTooManyRequests
 	client := newMergeTestClient(t, server.server.URL)
-	recordLogs(t)
 	meter := recordMetrics(t, client)
 	instance := telemetry.Get(telemetry.TelemetryFactoryParameters{Configuration: client.GetConfig().Telemetry})
 	builtIn := instance.Metrics

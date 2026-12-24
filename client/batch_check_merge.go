@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
+	"log"
 	"maps"
 	_nethttp "net/http"
 	"strconv"
@@ -90,8 +90,7 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 	case err == nil:
 		groups, err = resolveChecks(aliases, checks)
 		if err != nil {
-			slog.WarnContext(ctx, "merge_equivalent_checks: couldn't group the checks. Sending checks unmerged.",
-				"store_id", key.storeId, "authorization_model_id", key.authorizationModelId, "error", err)
+			client.logFallback("couldn't group the checks", key, 0, err)
 			groups = unmergedGroups(checks)
 			metrics.fallback(ctx, 0)
 		}
@@ -124,18 +123,27 @@ func authorizationHeader(headers map[string]string) string {
 }
 
 // loadModelAliases reads the model and works out its aliases. It runs once per shared read,
-// so it warns here, once per failed read, when the checks will be sent unmerged.
+// so it logs here, once per failed read, when the checks will be sent unmerged.
 func (client *OpenFgaClient) loadModelAliases(ctx _context.Context, key modelCacheKey, headers map[string]string) (*equivalentchecks.Aliases, error) {
 	aliases, err := client.readModelAliases(ctx, key, headers)
 	if err != nil && !errors.As(err, &failedCall{}) && !errors.As(err, &noToken{}) {
-		attrs := []any{"store_id", key.storeId, "authorization_model_id", key.authorizationModelId}
-		if status := responseStatusCode(err); status != 0 {
-			attrs = append(attrs, "status", status)
-		}
-		slog.WarnContext(ctx, "merge_equivalent_checks: couldn't read the authorization model. Sending checks unmerged.",
-			append(attrs, "error", err)...)
+		client.logFallback("couldn't read the authorization model", key, responseStatusCode(err), err)
 	}
 	return aliases, err
+}
+
+// logFallback logs why the checks are sent unmerged, only if the client's Debug is on.
+// status is the failed read's HTTP status, or 0 for none.
+func (client *OpenFgaClient) logFallback(reason string, key modelCacheKey, status int, err error) {
+	if config := client.GetConfig(); config == nil || !config.Debug {
+		return
+	}
+	statusField := ""
+	if status != 0 {
+		statusField = " status=" + strconv.Itoa(status)
+	}
+	log.Printf("merge_equivalent_checks: %s. Sending checks unmerged. store_id=%s authorization_model_id=%s%s error=%v",
+		reason, key.storeId, key.authorizationModelId, statusField, err)
 }
 
 // readModelAliases reads the model with the call's headers, without retrying the read. The

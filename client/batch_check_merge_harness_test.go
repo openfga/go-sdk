@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -276,6 +276,13 @@ func withClientTimeout(timeout time.Duration) mergeClientOption {
 	}
 }
 
+// withDebug turns on the client's Debug, so it logs why checks are sent unmerged.
+func withDebug() mergeClientOption {
+	return func(config *ClientConfiguration) {
+		config.Debug = true
+	}
+}
+
 func withTransport(transport http.RoundTripper) mergeClientOption {
 	return func(config *ClientConfiguration) {
 		config.HTTPClient = &http.Client{Transport: transport}
@@ -347,49 +354,56 @@ func waitForModelRead[V any](t *testing.T, cache *modelCache[V], key modelReadKe
 	})
 }
 
-// logRecorder keeps the records logged with log/slog while a test runs.
+// logRecorder keeps what the standard logger writes while a test runs.
 type logRecorder struct {
-	mu      sync.Mutex
-	records []slog.Record
+	mu     sync.Mutex
+	output strings.Builder
 }
 
-func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
-
-func (r *logRecorder) Handle(_ context.Context, record slog.Record) error {
+func (r *logRecorder) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.records = append(r.records, record.Clone())
-	return nil
+	return r.output.Write(p)
 }
 
-func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
-func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
-
-// warnings returns each warning's message and attributes.
-func (r *logRecorder) warnings() []map[string]string {
+// all returns everything logged.
+func (r *logRecorder) all() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var warnings []map[string]string
-	for _, record := range r.records {
-		if record.Level < slog.LevelWarn {
+	return r.output.String()
+}
+
+// fallbackLogs returns each logged merge fallback: its message as "msg", and its fields by
+// name. The error is the last field and can hold spaces.
+func (r *logRecorder) fallbackLogs() []map[string]string {
+	var logged []map[string]string
+	for _, line := range strings.Split(r.all(), "\n") {
+		start := strings.Index(line, "merge_equivalent_checks: ")
+		if start < 0 {
 			continue
 		}
-		attrs := map[string]string{"msg": record.Message}
-		record.Attrs(func(attr slog.Attr) bool {
-			attrs[attr.Key] = attr.Value.String()
-			return true
-		})
-		warnings = append(warnings, attrs)
+		fields := map[string]string{}
+		rest, errorField, _ := strings.Cut(line[start:], " error=")
+		fields["error"] = errorField
+		message, rest, _ := strings.Cut(rest, " store_id=")
+		fields["msg"] = message
+		for _, field := range strings.Fields("store_id=" + rest) {
+			name, value, _ := strings.Cut(field, "=")
+			fields[name] = value
+		}
+		logged = append(logged, fields)
 	}
-	return warnings
+	return logged
 }
 
+// recordLogs records the standard logger's output until the test ends. It swaps a global,
+// so tests that use it don't run in parallel.
 func recordLogs(t *testing.T) *logRecorder {
 	t.Helper()
 	recorder := &logRecorder{}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(recorder))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	previous := log.Writer()
+	log.SetOutput(recorder)
+	t.Cleanup(func() { log.SetOutput(previous) })
 	return recorder
 }
 
