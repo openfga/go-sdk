@@ -15,6 +15,7 @@ import (
 
 	"github.com/openfga/go-sdk/internal/constants"
 	"github.com/openfga/go-sdk/internal/utils/retryutils"
+	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
 )
 
@@ -513,6 +514,7 @@ func (e *apiExecutor) determineRetry(
 	var validationErr FgaApiValidationError
 	var authErr FgaApiAuthenticationError
 	var notFoundErr FgaApiNotFoundError
+	var tokenErr *oauth2.TokenError
 
 	switch {
 	case errors.As(err, &rateLimitErr):
@@ -526,6 +528,9 @@ func (e *apiExecutor) determineRetry(
 	case errors.As(err, &authErr):
 		return false, 0
 	case errors.As(err, &notFoundErr):
+		return false, 0
+	case errors.As(err, &tokenErr):
+		// The token client already retried the token request, and the request wasn't sent.
 		return false, 0
 	default:
 		// Network errors or body read errors
