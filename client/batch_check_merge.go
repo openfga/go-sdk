@@ -158,46 +158,14 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 		return newModelAliases(response.AuthorizationModel)
 	case tokenFailure.Marked():
 		return nil, noToken{err: err}
-	case modelReadFailsCall(executorResponse, err):
+	case isFgaApiError(executorResponse, err,
+		[]int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden},
+		[]string{string(fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND), string(fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND)}):
+		// Credentials that can't read the model, or a missing store or model, fail the call
+		// as they would with the option off.
 		return nil, failedCall{err: err}
 	}
 	return nil, err
-}
-
-// noToken is a model read that couldn't get an access token. It's remembered for
-// modelReadFailureTTL, and calls send unmerged so BatchCheck gets the token as with the option off.
-type noToken struct {
-	err error
-}
-
-func (e noToken) Error() string {
-	return e.err.Error()
-}
-
-// failedCall is a model read that fails the call that started it, which returns err as it
-// would with the option off. Calls that shared the read send their checks unmerged.
-type failedCall struct {
-	err error
-}
-
-func (e failedCall) Error() string {
-	return e.err.Error()
-}
-
-func (e failedCall) Unwrap() error {
-	return e.err
-}
-
-// modelReadFailsCall reports whether a failed model read fails the call: on a 401 or 403,
-// even if its body couldn't be read, or if the store or model doesn't exist.
-func modelReadFailsCall(response *fgaSdk.APIExecutorResponse, err error) bool {
-	if response != nil && (response.StatusCode == _nethttp.StatusUnauthorized || response.StatusCode == _nethttp.StatusForbidden) {
-		return true
-	}
-	var notFoundErr fgaSdk.FgaApiNotFoundError
-	var validationErr fgaSdk.FgaApiValidationError
-	return errors.As(err, &notFoundErr) && notFoundErr.ResponseCode() == fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND ||
-		errors.As(err, &validationErr) && validationErr.ResponseCode() == fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND
 }
 
 // failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
@@ -231,15 +199,6 @@ func newModelAliases(model *fgaSdk.AuthorizationModel) (*equivalentchecks.Aliase
 		return nil, FgaMergeEquivalentChecksError{error: "couldn't work out the authorization model's aliases", cause: err}
 	}
 	return aliases, nil
-}
-
-// responseStatusCode returns the HTTP status of an API error, or 0 if there's none.
-func responseStatusCode(err error) int {
-	var apiErr interface{ ResponseStatusCode() int }
-	if errors.As(err, &apiErr) {
-		return apiErr.ResponseStatusCode()
-	}
-	return 0
 }
 
 // resolveChecks groups the checks. A panic, or groups that don't hold every check exactly

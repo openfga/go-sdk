@@ -1799,42 +1799,6 @@ func TestBatchCheckMerge_RecordsMetricsWithTheCallsContext(t *testing.T) {
 	}
 }
 
-func TestModelReadFailsCall(t *testing.T) {
-	t.Parallel()
-
-	withStatus := func(status int) *fgaSdk.APIExecutorResponse {
-		return &fgaSdk.APIExecutorResponse{StatusCode: status}
-	}
-	testCases := []struct {
-		name     string
-		response *fgaSdk.APIExecutorResponse
-		err      error
-		want     bool
-	}{
-		{name: "401", response: withStatus(http.StatusUnauthorized), err: fgaSdk.FgaApiAuthenticationError{}, want: true},
-		{name: "403 whose body couldn't be read", response: withStatus(http.StatusForbidden), err: io.ErrUnexpectedEOF, want: true},
-		{name: "500", response: withStatus(http.StatusInternalServerError), err: fgaSdk.FgaApiInternalError{}},
-		{name: "other 404", response: withStatus(http.StatusNotFound), err: fgaSdk.FgaApiNotFoundError{}},
-		{name: "other 400", response: withStatus(http.StatusBadRequest), err: fgaSdk.FgaApiValidationError{}},
-		{name: "network error", err: errors.New("connection reset")},
-		{name: "context canceled", err: context.Canceled},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tc.want, modelReadFailsCall(tc.response, tc.err))
-		})
-	}
-}
-
-func TestReadErrors_HaveTheReadsMessage(t *testing.T) {
-	t.Parallel()
-
-	readErr := errors.New("403 forbidden")
-	assert.EqualError(t, failedCall{err: readErr}, readErr.Error())
-	assert.EqualError(t, noToken{err: readErr}, readErr.Error())
-}
-
 func TestFailedModelReadTTL(t *testing.T) {
 	t.Parallel()
 
