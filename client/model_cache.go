@@ -168,7 +168,7 @@ func (c *modelCache[V]) run(ctx _context.Context, key modelReadKey, pending *mod
 func safeRead[V any](ctx _context.Context, read modelReader[V]) (value V, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("model read panicked: %v", recovered)
+			err = FgaMergeEquivalentChecksError{error: fmt.Sprintf("model read panicked: %v", recovered)}
 		}
 	}()
 	return read(ctx)

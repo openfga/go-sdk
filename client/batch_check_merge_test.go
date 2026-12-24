@@ -1879,7 +1879,7 @@ func TestResolveChecks_RecoversFromAPanic(t *testing.T) {
 	var aliases *equivalentchecks.Aliases
 	groups, err := resolveChecks(aliases, mergeTestChecks())
 
-	require.Error(t, err)
+	require.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
 	assert.Contains(t, err.Error(), "panicked")
 	assert.Nil(t, groups)
 }
@@ -1907,7 +1907,7 @@ func TestCheckedGroups(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tc.groups, groups)
 			} else {
-				assert.Error(t, err)
+				assert.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
 				assert.Nil(t, groups)
 			}
 		})
@@ -1959,7 +1959,8 @@ func TestNewModelAliases(t *testing.T) {
 	}, groups)
 
 	_, err = newModelAliases(nil)
-	assert.Error(t, err)
+	assert.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
+	assert.EqualError(t, err, "the authorization model response is empty")
 
 	// A model decoded from JSON always encodes again, but one built in code might not.
 	unencodable := &fgaSdk.AuthorizationModel{TypeDefinitions: []fgaSdk.TypeDefinition{{
@@ -1967,8 +1968,14 @@ func TestNewModelAliases(t *testing.T) {
 		Relations: &map[string]fgaSdk.Userset{"viewer": {This: &map[string]interface{}{"x": math.NaN()}}},
 	}}}
 	_, err = newModelAliases(unencodable)
+	assert.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
 	var unsupported *json.UnsupportedValueError
 	assert.ErrorAs(t, err, &unsupported)
+
+	// A model the equivalentchecks package can't read.
+	_, err = newModelAliases(&fgaSdk.AuthorizationModel{TypeDefinitions: []fgaSdk.TypeDefinition{{}}})
+	assert.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
+	assert.ErrorContains(t, err, "couldn't work out the authorization model's aliases: ")
 }
 
 // customMetrics is an app's own telemetry.MetricsInterface. The merge metrics are only on

@@ -220,13 +220,17 @@ func failedModelReadTTL(err error) time.Duration {
 // newModelAliases works out the aliases of a model from its JSON form.
 func newModelAliases(model *fgaSdk.AuthorizationModel) (*equivalentchecks.Aliases, error) {
 	if model == nil {
-		return nil, errors.New("the authorization model response is empty")
+		return nil, FgaMergeEquivalentChecksError{error: "the authorization model response is empty"}
 	}
 	modelJSON, err := json.Marshal(model)
 	if err != nil {
-		return nil, err
+		return nil, FgaMergeEquivalentChecksError{error: "couldn't encode the authorization model", cause: err}
 	}
-	return equivalentchecks.NewAliases(modelJSON)
+	aliases, err := equivalentchecks.NewAliases(modelJSON)
+	if err != nil {
+		return nil, FgaMergeEquivalentChecksError{error: "couldn't work out the authorization model's aliases", cause: err}
+	}
+	return aliases, nil
 }
 
 // responseStatusCode returns the HTTP status of an API error, or 0 if there's none.
@@ -243,7 +247,7 @@ func responseStatusCode(err error) int {
 func resolveChecks(aliases *equivalentchecks.Aliases, checks []ClientBatchCheckItem) (groups []equivalentchecks.Group, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			groups, err = nil, fmt.Errorf("equivalentchecks.Resolve panicked: %v", recovered)
+			groups, err = nil, FgaMergeEquivalentChecksError{error: fmt.Sprintf("equivalentchecks.Resolve panicked: %v", recovered)}
 		}
 	}()
 
@@ -256,18 +260,18 @@ func checkedGroups(groups []equivalentchecks.Group, checks int) ([]equivalentche
 	count := 0
 	for _, group := range groups {
 		if len(group.Members) == 0 {
-			return nil, errors.New("equivalentchecks.Resolve returned an empty group")
+			return nil, FgaMergeEquivalentChecksError{error: "equivalentchecks.Resolve returned an empty group"}
 		}
 		for _, member := range group.Members {
 			if member < 0 || member >= checks || seen[member] {
-				return nil, fmt.Errorf("equivalentchecks.Resolve returned check %d in the wrong place", member)
+				return nil, FgaMergeEquivalentChecksError{error: fmt.Sprintf("equivalentchecks.Resolve returned check %d in the wrong place", member)}
 			}
 			seen[member] = true
 			count++
 		}
 	}
 	if count != checks {
-		return nil, fmt.Errorf("equivalentchecks.Resolve grouped %d of %d checks", count, checks)
+		return nil, FgaMergeEquivalentChecksError{error: fmt.Sprintf("equivalentchecks.Resolve grouped %d of %d checks", count, checks)}
 	}
 	return groups, nil
 }

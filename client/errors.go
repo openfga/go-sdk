@@ -38,3 +38,23 @@ func (e FgaInvalidError) Error() string {
 func (e FgaInvalidError) Param() string {
 	return e.param
 }
+
+// FgaMergeEquivalentChecksError is why BatchCheck with MergeEquivalentChecks on couldn't merge
+// the checks, for example a model it couldn't use. The checks are sent unmerged.
+type FgaMergeEquivalentChecksError struct {
+	error string
+	cause error
+}
+
+// Error returns the error's message, then its cause's if it has one.
+func (e FgaMergeEquivalentChecksError) Error() string {
+	if e.cause == nil {
+		return e.error
+	}
+	return e.error + ": " + e.cause.Error()
+}
+
+// Unwrap returns the error that caused it, or nil.
+func (e FgaMergeEquivalentChecksError) Unwrap() error {
+	return e.cause
+}

@@ -446,7 +446,7 @@ func TestModelCache_ReadPanicIsAnError(t *testing.T) {
 	panicking := func(context.Context) (string, error) { panic("bad model") }
 
 	_, hit, _, err := cache.lookup(context.Background(), testReadKey, panicking)
-	require.Error(t, err)
+	require.ErrorAs(t, err, &FgaMergeEquivalentChecksError{})
 	assert.Contains(t, err.Error(), "bad model")
 	assert.False(t, hit)
 
