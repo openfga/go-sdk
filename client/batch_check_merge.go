@@ -364,23 +364,23 @@ func expandResults(checks []ClientBatchCheckItem, groups []equivalentchecks.Grou
 // copyResult gives each check its own result, so changing one check's result doesn't
 // change the others in its group.
 func copyResult(result fgaSdk.BatchCheckSingleResult) fgaSdk.BatchCheckSingleResult {
-	copied := fgaSdk.BatchCheckSingleResult{Allowed: copyPointer(result.Allowed)}
+	var copied fgaSdk.BatchCheckSingleResult
+	if result.Allowed != nil {
+		copied.Allowed = fgaSdk.ToPtr(*result.Allowed)
+	}
 	if result.Error != nil {
-		copied.Error = &fgaSdk.CheckError{
-			InputError:    copyPointer(result.Error.InputError),
-			InternalError: copyPointer(result.Error.InternalError),
-			Message:       copyPointer(result.Error.Message),
+		copied.Error = &fgaSdk.CheckError{}
+		if result.Error.InputError != nil {
+			copied.Error.InputError = fgaSdk.ToPtr(*result.Error.InputError)
+		}
+		if result.Error.InternalError != nil {
+			copied.Error.InternalError = fgaSdk.ToPtr(*result.Error.InternalError)
+		}
+		if result.Error.Message != nil {
+			copied.Error.Message = fgaSdk.ToPtr(*result.Error.Message)
 		}
 	}
 	return copied
-}
-
-func copyPointer[T any](value *T) *T {
-	if value == nil {
-		return nil
-	}
-	copied := *value
-	return &copied
 }
 
 // mergeMetrics records the metrics of one BatchCheck call with MergeEquivalentChecks on.
