@@ -176,14 +176,13 @@ type BatchCheckOptions struct {
 	// a 10 second timeout, which a stalled token request ignores, and the read goes on if
 	// the call's context ends, so later calls can use it.
 	//
-	// The call fails before anything is sent if the store or model doesn't exist. Calls that
-	// shared that read send their checks unmerged instead. If the model read can't get an
-	// access token, the checks are sent unmerged, so BatchCheck requests the token with the
-	// client's retries; if it still can't get one, the call fails with the token error and
-	// sends nothing. Calls with the same Authorization header then send unmerged without
-	// reading the model for 1 second. If the model read fails for another reason, like a 401,
-	// a 403, a 429, a 5xx, a timeout or a network error, the checks are sent unmerged and, if
-	// Debug is on, the reason is logged with the log package. The model read isn't retried.
+	// The call fails before anything is sent if the store or model doesn't exist, or the model
+	// read can't get an access token after the token request's retries, as it would with the
+	// option off. Calls that shared that read send their checks unmerged instead. Neither is
+	// remembered, so the next call reads the model. If the model read fails for another
+	// reason, like a 401, a 403, a 429, a 5xx, a timeout or a network error, the checks are
+	// sent unmerged and, if Debug is on, the reason is logged with the log package. The model
+	// read isn't retried.
 	// Calls with the same Authorization header then send unmerged without reading the model:
 	// for 5 minutes after a 401 or 403, else for the response's Retry-After, up to 60
 	// seconds, or for 1 second without one. If the call's context ends before the model is

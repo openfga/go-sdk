@@ -34,13 +34,12 @@ func TestFgaMergeEquivalentChecksError(t *testing.T) {
 	})
 }
 
-func TestFailedCallNoTokenAndNoAccess_HaveTheirErrorsMessage(t *testing.T) {
+func TestFailedCallAndNoAccess_HaveTheirErrorsMessage(t *testing.T) {
 	t.Parallel()
 
 	readErr := errors.New("403 forbidden")
 	assert.EqualError(t, failedCall{err: readErr}, readErr.Error())
 	assert.ErrorIs(t, failedCall{err: readErr}, readErr)
-	assert.EqualError(t, noToken{err: readErr}, readErr.Error())
 	assert.EqualError(t, noAccess{err: readErr, status: http.StatusForbidden}, readErr.Error())
 	assert.ErrorIs(t, noAccess{err: readErr, status: http.StatusForbidden}, readErr)
 	assert.Equal(t, http.StatusForbidden, responseStatusCode(noAccess{err: io.ErrUnexpectedEOF, status: http.StatusForbidden}))

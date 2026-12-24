@@ -105,15 +105,11 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 			groups = unmergedGroups(checks)
 			metrics.fallback(ctx, 0)
 		}
-	case errors.As(err, &noToken{}):
-		// The read, or a recent one, had no token. BatchCheck requests it with the client's
-		// retries, as with the option off, and fails with the token error if it gets none.
-		groups = unmergedGroups(checks)
 	case started && errors.As(err, &failed):
 		return nil, failed.err
 	default:
-		// This includes a read another call started for a missing store or model: this call's
-		// own request then fails as it would with the option off.
+		// This includes a read another call started for a missing store or model, or that got
+		// no access token: this call's own requests then decide, as with the option off.
 		groups = unmergedGroups(checks)
 		metrics.fallback(ctx, responseStatusCode(err))
 	}
@@ -137,7 +133,7 @@ func authorizationHeader(headers map[string]string) string {
 // so it logs here, once per failed read, when the checks will be sent unmerged.
 func (client *OpenFgaClient) loadModelAliases(ctx _context.Context, key modelCacheKey, headers map[string]string) (*equivalentchecks.Aliases, error) {
 	aliases, err := client.readModelAliases(ctx, key, headers)
-	if err != nil && !errors.As(err, &failedCall{}) && !errors.As(err, &noToken{}) {
+	if err != nil && !errors.As(err, &failedCall{}) {
 		client.logFallback("couldn't read the authorization model", key, responseStatusCode(err), err)
 	}
 	return aliases, err
@@ -176,7 +172,8 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 	case err == nil:
 		return newModelAliases(response.AuthorizationModel)
 	case tokenFailure.Marked():
-		return nil, noToken{err: err}
+		// The token client has retried it. BatchCheck would fail the same way with the option off.
+		return nil, failedCall{err: err}
 	case isFgaApiError(executorResponse, err, []int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden}, nil):
 		// Matched on the response's status, which is there even if its body couldn't be read.
 		return nil, noAccess{err: err, status: executorResponse.StatusCode}
@@ -189,17 +186,14 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 }
 
 // failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
-// the call, modelReadNoAccessTTL for a 401 or 403, modelReadFailureTTL if it had no token,
-// else its Retry-After, capped, or modelReadFailureTTL.
+// the call, modelReadNoAccessTTL for a 401 or 403, else its Retry-After, capped, or
+// modelReadFailureTTL.
 func failedModelReadTTL(err error) time.Duration {
 	switch {
 	case errors.As(err, &failedCall{}):
 		return 0
 	case errors.As(err, &noAccess{}):
 		return modelReadNoAccessTTL
-	case errors.As(err, &noToken{}):
-		// A token error has no Retry-After from the API.
-		return modelReadFailureTTL
 	}
 	var retryAfter interface{ RetryAfterDurationInMs() int }
 	if errors.As(err, &retryAfter) && retryAfter.RetryAfterDurationInMs() > 0 {

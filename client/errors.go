@@ -80,15 +80,6 @@ func (e failedCall) Unwrap() error {
 	return e.err
 }
 
-// noToken wraps the error of a request that couldn't get an access token.
-type noToken struct {
-	err error
-}
-
-func (e noToken) Error() string {
-	return e.err.Error()
-}
-
 // noAccess wraps the error of a request that got a 401 or 403. It keeps the status, since
 // err may not have it if the response's body couldn't be read.
 type noAccess struct {
