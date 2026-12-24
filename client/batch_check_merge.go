@@ -30,6 +30,10 @@ const (
 	maxModelReadFailureTTL = 60 * time.Second
 )
 
+// modelReadNoAccessTTL is how long calls skip the model read after a 401 or 403, whatever
+// the response's Retry-After says.
+const modelReadNoAccessTTL = 5 * time.Minute
+
 func mergeEquivalentChecksEnabled(options *BatchCheckOptions) bool {
 	return options.MergeEquivalentChecks != nil && *options.MergeEquivalentChecks
 }
@@ -101,8 +105,8 @@ func (client *OpenFgaClient) groupEquivalentChecks(ctx _context.Context, key mod
 	case started && errors.As(err, &failed):
 		return nil, failed.err
 	default:
-		// This includes a read another call started that failed with that call's
-		// credentials: this call's own credentials decide, as with the option off.
+		// This includes a read another call started for a missing store or model: this call's
+		// own request then fails as it would with the option off.
 		groups = unmergedGroups(checks)
 		metrics.fallback(ctx, responseStatusCode(err))
 	}
@@ -166,22 +170,26 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 		return newModelAliases(response.AuthorizationModel)
 	case tokenFailure.Marked():
 		return nil, noToken{err: err}
-	case isFgaApiError(executorResponse, err,
-		[]int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden},
+	case isFgaApiError(executorResponse, err, []int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden}, nil):
+		// Matched on the response's status, which is there even if its body couldn't be read.
+		return nil, noAccess{err: err, status: executorResponse.StatusCode}
+	case isFgaApiError(executorResponse, err, nil,
 		[]string{string(fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND), string(fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND)}):
-		// Credentials that can't read the model, or a missing store or model, fail the call
-		// as they would with the option off.
+		// A missing store or model fails the call, as it would with the option off.
 		return nil, failedCall{err: err}
 	}
 	return nil, err
 }
 
 // failedModelReadTTL returns how long to remember a failed model read: not at all if it fails
-// the call, modelReadFailureTTL if it had no token, else its Retry-After, capped, or that.
+// the call, modelReadNoAccessTTL for a 401 or 403, modelReadFailureTTL if it had no token,
+// else its Retry-After, capped, or modelReadFailureTTL.
 func failedModelReadTTL(err error) time.Duration {
 	switch {
 	case errors.As(err, &failedCall{}):
 		return 0
+	case errors.As(err, &noAccess{}):
+		return modelReadNoAccessTTL
 	case errors.As(err, &noToken{}):
 		// A token error has no Retry-After from the API.
 		return modelReadFailureTTL

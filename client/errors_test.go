@@ -34,13 +34,16 @@ func TestFgaMergeEquivalentChecksError(t *testing.T) {
 	})
 }
 
-func TestFailedCallAndNoToken_HaveTheirErrorsMessage(t *testing.T) {
+func TestFailedCallNoTokenAndNoAccess_HaveTheirErrorsMessage(t *testing.T) {
 	t.Parallel()
 
 	readErr := errors.New("403 forbidden")
 	assert.EqualError(t, failedCall{err: readErr}, readErr.Error())
 	assert.ErrorIs(t, failedCall{err: readErr}, readErr)
 	assert.EqualError(t, noToken{err: readErr}, readErr.Error())
+	assert.EqualError(t, noAccess{err: readErr, status: http.StatusForbidden}, readErr.Error())
+	assert.ErrorIs(t, noAccess{err: readErr, status: http.StatusForbidden}, readErr)
+	assert.Equal(t, http.StatusForbidden, responseStatusCode(noAccess{err: io.ErrUnexpectedEOF, status: http.StatusForbidden}))
 }
 
 // fgaApiErrorFor returns what the executor returns when the API answers with status and body.
@@ -65,7 +68,7 @@ func fgaApiErrorFor(t *testing.T, status int, body string) (*fgaSdk.APIExecutorR
 func TestIsFgaApiError(t *testing.T) {
 	t.Parallel()
 
-	// What a model read that fails the call looks for.
+	// Statuses and codes like the ones the model read looks for.
 	statuses := []int{http.StatusUnauthorized, http.StatusForbidden}
 	codes := []string{string(fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND), string(fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND)}
 	testCases := []struct {

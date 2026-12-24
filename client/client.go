@@ -160,29 +160,28 @@ type BatchCheckOptions struct {
 	// and copies the answer back to each of them. Two kinds of checks merge: aliases (like
 	// define can_share: can_view) and exact repeats. nil or false leaves it off.
 	//
-	// It needs an authorization model ID, in these options or on the client, and read access
-	// to that model. The client keeps up to 32 models it has read, dropping the least recently
-	// used one, and reads a model again when it doesn't have it. So create the client once and
-	// reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
+	// It needs an authorization model ID, in these options or on the client, and merges only
+	// with read access to that model. The client keeps up to 32 models it has read, dropping
+	// the least recently used one, and reads a model again when it doesn't have it. So create
+	// the client once and reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
 	// the option off.
 	//
 	// Calls that send the same Authorization header share a model read. Its HTTP request has
 	// a 10 second timeout, which a stalled token request ignores, and the read goes on if
 	// the call's context ends, so later calls can use it.
 	//
-	// The call fails before anything is sent if the store or model doesn't exist, or reading
-	// the model returns a 401 or 403. Calls that shared that read send their checks unmerged
-	// instead, so their own credentials decide. If the model read can't get an access token,
-	// the checks are sent unmerged, so BatchCheck requests the token with the client's
-	// retries; if it still can't get one, the call fails with the token error and sends
-	// nothing. Calls with the same Authorization header then send unmerged without reading
-	// the model for 1 second. If the model read fails for another reason, like a 429, a 5xx,
-	// a timeout or a network error, the checks are sent unmerged and, if Debug is on, the
-	// reason is logged with the log package. The model read isn't retried. Calls with the
-	// same Authorization header then send unmerged without reading the model for the
-	// response's Retry-After, up to 60 seconds, or for 1 second without one. If the call's
-	// context ends before the model is read, the call returns the context's error and sends
-	// nothing.
+	// The call fails before anything is sent if the store or model doesn't exist. Calls that
+	// shared that read send their checks unmerged instead. If the model read can't get an
+	// access token, the checks are sent unmerged, so BatchCheck requests the token with the
+	// client's retries; if it still can't get one, the call fails with the token error and
+	// sends nothing. Calls with the same Authorization header then send unmerged without
+	// reading the model for 1 second. If the model read fails for another reason, like a 401,
+	// a 403, a 429, a 5xx, a timeout or a network error, the checks are sent unmerged and, if
+	// Debug is on, the reason is logged with the log package. The model read isn't retried.
+	// Calls with the same Authorization header then send unmerged without reading the model:
+	// for 5 minutes after a 401 or 403, else for the response's Retry-After, up to 60
+	// seconds, or for 1 second without one. If the call's context ends before the model is
+	// read, the call returns the context's error and sends nothing.
 	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 

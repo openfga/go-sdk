@@ -89,6 +89,26 @@ func (e noToken) Error() string {
 	return e.err.Error()
 }
 
+// noAccess wraps the error of a request that got a 401 or 403. It keeps the status, since
+// err may not have it if the response's body couldn't be read.
+type noAccess struct {
+	err    error
+	status int
+}
+
+func (e noAccess) Error() string {
+	return e.err.Error()
+}
+
+func (e noAccess) Unwrap() error {
+	return e.err
+}
+
+// ResponseStatusCode returns the response's HTTP status.
+func (e noAccess) ResponseStatusCode() int {
+	return e.status
+}
+
 // isFgaApiError reports whether a request failed with one of the HTTP statuses, or with an FGA
 // API error whose code is one of codes. The response gives the status even if its body wasn't read.
 func isFgaApiError(response *fgaSdk.APIExecutorResponse, err error, statuses []int, codes []string) bool {

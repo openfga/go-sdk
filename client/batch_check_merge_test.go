@@ -465,6 +465,8 @@ var fallbackCases = []fallbackCase{
 	{name: "503", status: http.StatusServiceUnavailable, body: `{"code":"internal_error","message":"busy"}`, wantStatus: "503"},
 	{name: "other 404", status: http.StatusNotFound, body: `{"code":"undefined_endpoint","message":"no"}`, wantStatus: "404"},
 	{name: "other 400", status: http.StatusBadRequest, body: `{"code":"validation_error","message":"no"}`, wantStatus: "400"},
+	{name: "401", status: http.StatusUnauthorized, body: `{"code":"unauthenticated","message":"no"}`, wantStatus: "401"},
+	{name: "403", status: http.StatusForbidden, body: `{"code":"forbidden","message":"no"}`, wantStatus: "403"},
 	{name: "timeout", transport: os.ErrDeadlineExceeded, wantInError: "i/o timeout"},
 	{name: "connection reset", transport: errors.New("connection reset by peer"), wantInError: "connection reset"},
 	{name: "empty model response", body: `{}`, wantInError: "empty"},
@@ -581,8 +583,9 @@ func TestBatchCheckMerge_DoesNotRetryAModelReadThatFailsInTransit(t *testing.T) 
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
 }
 
-// While model reads fail with a 429 or 5xx, calls don't each read the model again.
-func TestBatchCheckMerge_RemembersAFailedModelReadForItsRetryAfter(t *testing.T) {
+// While model reads fail with a 401, 403, 429 or 5xx, calls don't each read the model again.
+// A 401 or 403 is remembered for 5 minutes, whatever its Retry-After.
+func TestBatchCheckMerge_RemembersAFailedModelRead(t *testing.T) {
 	testCases := []struct {
 		name       string
 		status     int
@@ -593,6 +596,8 @@ func TestBatchCheckMerge_RemembersAFailedModelReadForItsRetryAfter(t *testing.T)
 		{name: "503 with Retry-After", status: http.StatusServiceUnavailable, retryAfter: "2", window: 2 * time.Second},
 		{name: "Retry-After over the cap", status: http.StatusTooManyRequests, retryAfter: "3600", window: maxModelReadFailureTTL},
 		{name: "no Retry-After", status: http.StatusInternalServerError, window: modelReadFailureTTL},
+		{name: "401 with Retry-After", status: http.StatusUnauthorized, retryAfter: "2", window: modelReadNoAccessTTL},
+		{name: "403", status: http.StatusForbidden, window: modelReadNoAccessTTL},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -792,26 +797,6 @@ var failCases = []failCase{
 			assert.Equal(t, fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND, validation.ResponseCode())
 		},
 	},
-	{
-		name:   "401",
-		status: http.StatusUnauthorized,
-		body:   `{"code":"unauthenticated","message":"no"}`,
-		check: func(t *testing.T, err error) {
-			var auth fgaSdk.FgaApiAuthenticationError
-			require.ErrorAs(t, err, &auth)
-			assert.Equal(t, http.StatusUnauthorized, auth.ResponseStatusCode())
-		},
-	},
-	{
-		name:   "403",
-		status: http.StatusForbidden,
-		body:   `{"code":"forbidden","message":"no"}`,
-		check: func(t *testing.T, err error) {
-			var auth fgaSdk.FgaApiAuthenticationError
-			require.ErrorAs(t, err, &auth)
-			assert.Equal(t, http.StatusForbidden, auth.ResponseStatusCode())
-		},
-	},
 }
 
 func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testing.T) {
@@ -843,53 +828,54 @@ func TestBatchCheckMerge_FailsBeforeSendingWhenTheModelReadFailsTheCall(t *testi
 }
 
 // The executor returns a raw I/O error when a response's body can't be read, before it
-// turns the status into an API error. A 401 or 403 must still fail the call.
+// turns the status into an API error. A 401 or 403 still gets its status and 5 minutes.
 func TestBatchCheckMerge_AModelReadWhoseBodyCantBeRead(t *testing.T) {
-	testCases := []struct {
-		status    int
-		failsCall bool
-	}{
-		{status: http.StatusUnauthorized, failsCall: true},
-		{status: http.StatusForbidden, failsCall: true},
-		{status: http.StatusServiceUnavailable},
-	}
-	for _, tc := range testCases {
-		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+	t.Run("401 or 403", func(t *testing.T) {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 			server := newFakeFgaServer(t)
-			server.modelStatus = tc.status
+			server.modelStatus = status
 			server.modelBody = `{"code":"error"`
 			server.modelBodyCut = true
-			// With Debug on, the SDK dumps each response, which reads the body first and
-			// returns its error without the status. So Debug is on only to check the log.
-			var options []mergeClientOption
-			if !tc.failsCall {
-				options = append(options, withDebug())
-			}
-			client := newMergeTestClient(t, server.server.URL, options...)
-			logs := recordLogs(t)
+			// Debug stays off: with it on, the SDK dumps each response, which reads the body
+			// first and returns its error without the response, so the status is lost.
+			client := newMergeTestClient(t, server.server.URL)
+			clock := newTestClock()
+			client.modelCache.now = clock.Now
 			meter := recordMetrics(t, client)
 
-			_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
-
-			assert.Equal(t, 1, server.modelReadCount())
-			fallbacks := meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK)
-			if tc.failsCall {
-				// The same error as with the option off, and nothing sent.
-				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-				assert.False(t, errors.As(err, &failedCall{}), "the call returns the read's own error")
-				assert.Equal(t, 0, server.batchRequestCount())
-				assert.Empty(t, fallbacks)
-				return
+			for range 2 {
+				_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+				require.NoError(t, err)
+				clock.Advance(modelReadNoAccessTTL - time.Millisecond)
 			}
-			// Like a network error: the error has no status.
-			require.NoError(t, err)
-			assert.Equal(t, unmergedSent, server.sentChecks(t))
-			logged := logs.fallbackLogs()
-			require.Len(t, logged, 1)
-			assert.NotContains(t, logged[0], "status")
-			assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, fallbacks)
-		})
-	}
+
+			assert.Equal(t, 1, server.modelReadCount(), "status %d", status)
+			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), unmergedSent...), server.sentChecks(t))
+			fallback := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: strconv.Itoa(status)})}
+			assert.Equal(t, []counterAdd{fallback, fallback}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+		}
+	})
+
+	t.Run("503", func(t *testing.T) {
+		server := newFakeFgaServer(t)
+		server.modelStatus = http.StatusServiceUnavailable
+		server.modelBody = `{"code":"error"`
+		server.modelBodyCut = true
+		client := newMergeTestClient(t, server.server.URL, withDebug())
+		logs := recordLogs(t)
+		meter := recordMetrics(t, client)
+
+		_, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+
+		// Like a network error: the error has no status.
+		require.NoError(t, err)
+		assert.Equal(t, 1, server.modelReadCount())
+		assert.Equal(t, unmergedSent, server.sentChecks(t))
+		logged := logs.fallbackLogs()
+		require.Len(t, logged, 1)
+		assert.NotContains(t, logged[0], "status")
+		assert.Equal(t, []counterAdd{{value: 1, attrs: mergeTestAttributes}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+	})
 }
 
 func TestBatchCheckMerge_ACancelledCallReturnsTheContextError(t *testing.T) {
@@ -1392,8 +1378,8 @@ func TestBatchCheckMerge_OneModelReadWhileTheTokenIssuerStalls(t *testing.T) {
 	assert.Equal(t, []sentCheck{{"merged-1", "viewer"}, {"d", "editor"}}, server.sentChecks(t))
 }
 
-// The call that started a read that fails the call fails with its error. A call that shared
-// the read sends its checks unmerged, so its own credentials decide, as with the option off.
+// The call that started a read for a missing store or model fails with its error. A call that
+// shared the read sends its checks unmerged, so its own request decides, as with the option off.
 func TestBatchCheckMerge_ACallThatSharedAReadThatFailsTheCallSendsUnmerged(t *testing.T) {
 	for _, tc := range failCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1435,6 +1421,7 @@ func TestBatchCheckMerge_ACallThatSharedAReadThatFailsTheCallSendsUnmerged(t *te
 
 // Credentials can be in a header other than Authorization, so calls with different ones can
 // share a read. A call with a good key that shares a read with a bad key's 401 isn't failed.
+// The 401 is remembered for their shared read key, so the good key's calls send unmerged too.
 func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testing.T) {
 	gate := make(chan struct{})
 	var once sync.Once
@@ -1458,6 +1445,8 @@ func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testin
 	}))
 	t.Cleanup(api.Close)
 	client := newMergeTestClient(t, api.URL, withDebug())
+	clock := newTestClock()
+	client.modelCache.now = clock.Now
 	logs := recordLogs(t)
 	meter := recordMetrics(t, client)
 	withKey := func(key string) BatchCheckOptions {
@@ -1478,21 +1467,69 @@ func TestBatchCheckMerge_ACallIsNotFailedByTheCredentialsOfASharedRead(t *testin
 	waitForCallsWaitingForAModelRead(t, 2)
 	release()
 
+	// The bad call's own BatchCheck request gets the 401, as with the option off.
 	var auth fgaSdk.FgaApiAuthenticationError
 	require.ErrorAs(t, <-bad, &auth)
 	require.NoError(t, <-good)
 	assert.Equal(t, 1, server.modelReadCount(), "the good call shared the bad call's read")
 	assert.Equal(t, unmergedSent, server.sentChecks(t))
-	assert.Empty(t, logs.fallbackLogs())
-	assert.Equal(t, []counterAdd{{value: 1, attrs: withAttributes(map[string]string{
-		telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "401",
-	})}}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+	assert.Len(t, logs.fallbackLogs(), 1)
+	fallback := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: "401"})}
+	assert.Equal(t, []counterAdd{fallback, fallback}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
 
-	// Nothing was remembered: the next good call reads the model and merges.
+	// Within 5 minutes, a good call skips the read. After that, it reads the model and merges.
+	clock.Advance(modelReadNoAccessTTL - time.Millisecond)
 	_, err := mergedBatchCheck(client, mergeTestChecks(), withKey("good"))
 	require.NoError(t, err)
+	assert.Equal(t, 1, server.modelReadCount())
+	clock.Advance(time.Millisecond)
+	_, err = mergedBatchCheck(client, mergeTestChecks(), withKey("good"))
+	require.NoError(t, err)
 	assert.Equal(t, 2, server.modelReadCount())
-	assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
+	assert.Equal(t, append(append(append([]sentCheck{}, unmergedSent...), unmergedSent...), sentCheck{"merged-1", "viewer"}, sentCheck{"d", "editor"}), server.sentChecks(t))
+}
+
+// Calls that share a read that gets a 401 or 403 all send their checks unmerged, and each
+// records the fallback with the status. The read is logged once, and remembered.
+func TestBatchCheckMerge_CallsThatShareA401Or403ReadSendUnmerged(t *testing.T) {
+	for _, tc := range fallbackCases {
+		if tc.status != http.StatusUnauthorized && tc.status != http.StatusForbidden {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeFgaServer(t)
+			server.modelStatus = tc.status
+			server.modelBody = tc.body
+			release := server.gateModelReads(t)
+			client := newMergeTestClient(t, server.server.URL, withDebug())
+			logs := recordLogs(t)
+			meter := recordMetrics(t, client)
+
+			calls := make(chan *fgaSdk.BatchCheckResponse, 2)
+			call := func() {
+				response, err := mergedBatchCheck(client, mergeTestChecks(), BatchCheckOptions{})
+				assert.NoError(t, err)
+				calls <- response
+			}
+			go call()
+			waitForModelRead(t, client.modelCache, mergeReadKey)
+			go call()
+			waitForCallsWaitingForAModelRead(t, 2)
+			release()
+
+			for range 2 {
+				assert.Equal(t, map[string]bool{"a": true, "b": false, "c": false, "d": false}, allowedByID(t, <-calls))
+			}
+			assert.Equal(t, 1, server.modelReadCount())
+			assert.Equal(t, append(append([]sentCheck{}, unmergedSent...), unmergedSent...), server.sentChecks(t))
+			assert.Len(t, logs.fallbackLogs(), 1)
+			fallback := counterAdd{value: 1, attrs: withAttributes(map[string]string{telemetry.ATTR_HTTP_RESPONSE_STATUS_CODE: tc.wantStatus})}
+			assert.Equal(t, []counterAdd{fallback, fallback}, meter.adds(telemetry.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK))
+			client.modelCache.mu.Lock()
+			assert.Len(t, client.modelCache.failures, 1)
+			client.modelCache.mu.Unlock()
+		})
+	}
 }
 
 // A call that waits for a read that gets no token, after the call that started it left,
@@ -1863,7 +1900,8 @@ func TestFailedModelReadTTL(t *testing.T) {
 		err  error
 		want time.Duration
 	}{
-		{name: "fails the call", err: failedCall{err: fgaSdk.FgaApiAuthenticationError{}}, want: 0},
+		{name: "fails the call", err: failedCall{err: fgaSdk.FgaApiNotFoundError{}}, want: 0},
+		{name: "401 or 403", err: noAccess{err: fgaSdk.FgaApiAuthenticationError{}, status: http.StatusUnauthorized}, want: modelReadNoAccessTTL},
 		{name: "no token", err: noToken{err: errors.New("oauth2: cannot fetch token")}, want: modelReadFailureTTL},
 		{name: "429 with Retry-After", err: apiError(http.StatusTooManyRequests, "30"), want: 30 * time.Second},
 		{name: "503 with Retry-After", err: fmt.Errorf("read: %w", apiError(http.StatusServiceUnavailable, "2")), want: 2 * time.Second},
