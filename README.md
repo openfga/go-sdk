@@ -837,12 +837,7 @@ data.GetResult() = {
 
 ###### Merge equivalent checks
 
-Set `MergeEquivalentChecks` to `openfga.ToPtr(true)` to send equivalent checks only once. The SDK copies the result, including any error, back to every check in the group.
-
-The SDK can merge checks with the same user, object, context, and contextual tuples in two cases.
-
-- The checks use the same relation.
-- One relation is an alias of the other, such as `define can_view: viewer`, or the relations resolve to the same relation through aliases.
+Set `MergeEquivalentChecks` to `openfga.ToPtr(true)` to send equivalent checks only once. Each of them still gets the result, including any error. Checks are equivalent when they have the same user, object, context and contextual tuples, and their relations are the same or aliases of the same relation, like `define can_view: viewer`.
 
 ```golang
 options := BatchCheckOptions{
@@ -856,12 +851,11 @@ data, err := fgaClient.BatchCheck(context.Background()).Body(body).Options(optio
 
 The option is off by default.
 
-- Leave `MergeEquivalentChecks` nil or set it to `openfga.ToPtr(false)` to keep it off.
-- Set an authorization model ID and use credentials that can read the model. A missing model or store, or a model read that returns 401 or 403, fails the call before sending any checks. A call that was waiting for another call's read of the model sends its checks unmerged instead, so its own credentials decide. If the model read can't get an access token, the SDK sends the checks unmerged, and their requests get the token with the client's retries. If they can't either, the call fails with the token error and sends nothing. For the next second, calls with the same `Authorization` header skip the model read and send their checks unmerged.
-- Reuse the client to avoid extra model reads. Each client caches up to 32 models, evicts the least recently used model when the cache is full, and reads an evicted model again when needed. Concurrent calls for the same uncached model that send the same `Authorization` header share one read, which uses the headers of the call that started it.
-- If a model read times out or returns an error such as 429 or 5xx, the SDK sends the checks unmerged. It skips retries for that read. For the response's `Retry-After` if it's positive (up to 60 seconds), or else 1 second, calls with the same `Authorization` header send their checks unmerged without reading the model again. If the call's context ends while it waits for the model, the call returns the context's error and sends nothing. The read keeps going, with a 10-second timeout on its HTTP request, so later calls can use the model.
-- Give every check a unique correlation ID that matches `^[\w\d-]{1,36}$` (ASCII). With the option on, a missing one fails the call before sending any checks.
-- The response doesn't say how many checks were sent. For that count (`fga-client.batch_check.checks_sent`) and the model cache metrics, see [OpenTelemetry](docs/OpenTelemetry.md).
+- Needs an authorization model ID, in the options or the configuration, and a correlation ID on every check.
+- Reuse the client: it caches the models it reads.
+- If the model can't be read, for example on a 429 or 5xx, the checks are sent unmerged. A 401 or 403, or a missing store or model, fails the call.
+- For the number of checks sent, see `fga-client.batch_check.checks_sent` in [OpenTelemetry](docs/OpenTelemetry.md).
+- For the full rules, see the [RFC](https://github.com/openfga/rfcs/blob/main/20261106-sdk-batch-check-merge-equivalent-checks.md).
 
 ##### Expand
 
