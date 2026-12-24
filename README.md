@@ -853,7 +853,7 @@ The option is off by default.
 
 - Needs an authorization model ID, in the options or the configuration, and a correlation ID on every check.
 - Reuse the client: it caches the models it reads.
-- If the model can't be read, for example on a 429 or 5xx, the checks are sent unmerged. A 401 or 403, or a missing store or model, fails the call.
+- If the model can't be read, for example on a 401, 403, 429 or 5xx, the checks are sent unmerged. A missing store or model, or no access token, fails the call.
 - For the number of checks sent, see `fga-client.batch_check.checks_sent` in [OpenTelemetry](docs/OpenTelemetry.md).
 - For the full rules, see the [RFC](https://github.com/openfga/rfcs/blob/main/20261106-sdk-batch-check-merge-equivalent-checks.md).
 
