@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	_context "context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"maps"
 	_nethttp "net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +53,11 @@ func (client *OpenFgaClient) mergedBatchCheck(ctx _context.Context, storeId stri
 		}
 	}
 	if err := validateCorrelationIds(checks); err != nil {
+		return nil, err
+	}
+	// Grouping and sending use this copy, so what's sent is what was compared.
+	checks, err := snapshotChecks(checks)
+	if err != nil {
 		return nil, err
 	}
 
@@ -249,6 +256,57 @@ func checkedGroups(groups []equivalentchecks.Group, checks int) ([]equivalentche
 		return nil, FgaMergeEquivalentChecksError{error: fmt.Sprintf("equivalentchecks.Resolve grouped %d of %d checks", count, checks)}
 	}
 	return groups, nil
+}
+
+// snapshotChecks copies the checks, with each context and condition context encoded once and
+// decoded back. MarshalJSON and MarshalText methods then run once, as with the option off.
+func snapshotChecks(checks []ClientBatchCheckItem) ([]ClientBatchCheckItem, error) {
+	snapshot := make([]ClientBatchCheckItem, len(checks))
+	for i := range checks {
+		check := checks[i]
+		var err error
+		if check.Context, err = snapshotContext(check.Context); err != nil {
+			return nil, err
+		}
+		// Cloned so the caller's tuples keep their own conditions. nil stays nil.
+		check.ContextualTuples = slices.Clone(check.ContextualTuples)
+		for j := range check.ContextualTuples {
+			tuple := &check.ContextualTuples[j]
+			if tuple.Condition == nil {
+				continue
+			}
+			condition := *tuple.Condition
+			if condition.Context, err = snapshotContext(condition.Context); err != nil {
+				return nil, err
+			}
+			tuple.Condition = &condition
+		}
+		snapshot[i] = check
+	}
+	return snapshot, nil
+}
+
+// snapshotContext encodes a context and decodes it back, keeping each number's text. A nil
+// pointer stays nil, and a pointer to a nil map, which is sent as null, stays one.
+func snapshotContext(context *map[string]interface{}) (*map[string]interface{}, error) {
+	if context == nil {
+		return nil, nil
+	}
+	if *context == nil {
+		return new(map[string]interface{}), nil
+	}
+	var decoded map[string]interface{}
+	encoded, err := json.Marshal(*context)
+	if err == nil {
+		// Decoding fails only past 10,000 levels, which Go 1.26's encoder allows but 1.27's doesn't.
+		decoder := json.NewDecoder(bytes.NewReader(encoded))
+		decoder.UseNumber()
+		err = decoder.Decode(&decoded)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &decoded, nil
 }
 
 // toEquivalentChecks converts the checks for Resolve. Values are passed through as they are,

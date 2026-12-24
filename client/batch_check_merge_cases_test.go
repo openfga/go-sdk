@@ -140,6 +140,9 @@ func TestEquivalentChecksSharedCases(t *testing.T) {
 			for j, check := range testCase.Checks {
 				checks[j] = toClientCheck(check)
 			}
+			// Grouped and sent from the snapshot, as BatchCheck does.
+			checks, err = snapshotChecks(checks)
+			require.NoError(t, err)
 
 			groups, err := resolveChecks(aliases, checks)
 			require.NoError(t, err)

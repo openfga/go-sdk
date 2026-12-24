@@ -160,11 +160,17 @@ type BatchCheckOptions struct {
 	// and copies the answer back to each of them. Two kinds of checks merge: aliases (like
 	// define can_share: can_view) and exact repeats. nil or false leaves it off.
 	//
+	// The SDK encodes each check's context, and each contextual tuple's condition context,
+	// once, then compares and sends that copy. So MarshalJSON and MarshalText methods run
+	// once, as with the option off, and numbers are sent as they were first encoded. A
+	// context that can't be encoded fails the call before anything is sent, with the
+	// json.Marshal error.
+	//
 	// It needs an authorization model ID, in these options or on the client, and merges only
 	// with read access to that model. The client keeps up to 32 models it has read, dropping
 	// the least recently used one, and reads a model again when it doesn't have it. So create
-	// the client once and reuse it. Every check needs a unique correlation ID that matches ^[\w\d-]{1,36}$, as with
-	// the option off.
+	// the client once and reuse it. Every check needs a unique correlation ID that matches
+	// ^[\w\d-]{1,36}$, as with the option off.
 	//
 	// Calls that send the same Authorization header share a model read. Its HTTP request has
 	// a 10 second timeout, which a stalled token request ignores, and the read goes on if
