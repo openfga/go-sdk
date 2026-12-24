@@ -214,6 +214,33 @@ func (e fakeNetError) Error() string   { return "fake network error" }
 func (e fakeNetError) Timeout() bool   { return e.timeout }
 func (e fakeNetError) Temporary() bool { return e.temporary }
 
+// TestTokenErrorUsesTheFirstErrorWithTheMethod pins errors.As semantics: in a joined error, the
+// first error with a Timeout or Temporary method decides, even if a later one would say true.
+func TestTokenErrorUsesTheFirstErrorWithTheMethod(t *testing.T) {
+	t.Parallel()
+	no, yes := fakeNetError{}, fakeNetError{timeout: true, temporary: true}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "not a timeout first", err: errors.Join(no, yes), want: false},
+		{name: "a timeout first", err: errors.Join(yes, no), want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tokenErr := &TokenError{Err: tc.err}
+			if got := tokenErr.Timeout(); got != tc.want {
+				t.Errorf("Timeout() = %v; want %v", got, tc.want)
+			}
+			if got := tokenErr.Temporary(); got != tc.want {
+				t.Errorf("Temporary() = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTokenErrorTimeoutAndTemporary(t *testing.T) {
 	tests := []struct {
 		name          string

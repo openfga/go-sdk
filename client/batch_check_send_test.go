@@ -7,27 +7,27 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	fgaSdk "github.com/openfga/go-sdk"
 )
 
-// Like the rest of this package's tests, these don't run in parallel: other tests swap
-// http.DefaultTransport with httpmock. The client here has its own transport.
-
 // sendOutcomeTransport fails, before sending it, every BatchCheck request whose first check's
-// correlation ID starts with "unsent".
+// correlation ID starts with "unsent", or whose context has ended, as http.Transport does.
 type sendOutcomeTransport struct {
 	base http.RoundTripper
 }
 
 func (s sendOutcomeTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if err := request.Context().Err(); err != nil {
+		return nil, err
+	}
 	body, err := io.ReadAll(request.Body)
 	if err != nil {
 		return nil, err
@@ -43,33 +43,30 @@ func (s sendOutcomeTransport) RoundTrip(request *http.Request) (*http.Response, 
 	return s.base.RoundTrip(sent)
 }
 
-// newSendOutcomeClient returns a client whose server answers each BatchCheck request by its
+// newSendOutcomeClient returns a client whose mock API answers each BatchCheck request by its
 // first check's correlation ID: a 400 for "api-error", results for anything else.
 func newSendOutcomeClient(t *testing.T) *OpenFgaClient {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mock := httpmock.NewMockTransport()
+	mock.RegisterResponder(http.MethodPost, "=~/batch-check$", func(r *http.Request) (*http.Response, error) {
 		var batch fgaSdk.BatchCheckRequest
 		_ = json.NewDecoder(r.Body).Decode(&batch)
-		w.Header().Set("Content-Type", "application/json")
 		if len(batch.Checks) > 0 && strings.HasPrefix(batch.Checks[0].CorrelationId, "api-error") {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"code":"validation_error","message":"invalid"}`))
-			return
+			response := httpmock.NewStringResponse(http.StatusBadRequest, `{"code":"validation_error","message":"invalid"}`)
+			response.Header.Set("Content-Type", "application/json")
+			return response, nil
 		}
 		results := map[string]fgaSdk.BatchCheckSingleResult{}
 		for _, check := range batch.Checks {
 			results[check.CorrelationId] = fgaSdk.BatchCheckSingleResult{Allowed: fgaSdk.ToPtr(true)}
 		}
-		_ = json.NewEncoder(w).Encode(fgaSdk.BatchCheckResponse{Result: &results})
-	}))
-	t.Cleanup(server.Close)
-	transport := &http.Transport{}
-	t.Cleanup(transport.CloseIdleConnections)
+		return httpmock.NewJsonResponse(http.StatusOK, fgaSdk.BatchCheckResponse{Result: &results})
+	})
 
 	client, err := NewSdkClient(&ClientConfiguration{
-		ApiUrl:      server.URL,
+		ApiUrl:      "http://fga.example",
 		StoreId:     "01YCP46JKYM8FJCQ37NMBYHE5X",
-		HTTPClient:  &http.Client{Transport: sendOutcomeTransport{base: transport}},
+		HTTPClient:  &http.Client{Transport: sendOutcomeTransport{base: mock}},
 		RetryParams: &fgaSdk.RetryParams{MaxRetry: 0, MinWaitInMs: 1},
 	})
 	require.NoError(t, err)
@@ -85,6 +82,7 @@ func checksWithIds(ids ...string) []ClientBatchCheckItem {
 }
 
 func TestSendBatchChecks_CountsTheChecksTheAPIAnswered(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		name         string
 		ids          []string
@@ -99,6 +97,7 @@ func TestSendBatchChecks_CountsTheChecksTheAPIAnswered(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			client := newSendOutcomeClient(t)
 			options := &BatchCheckOptions{MaxBatchSize: fgaSdk.ToPtr(tc.maxBatchSize)}
 
@@ -121,6 +120,7 @@ func TestSendBatchChecks_CountsTheChecksTheAPIAnswered(t *testing.T) {
 }
 
 func TestSendBatchChecks_CountsNothingForACancelledContext(t *testing.T) {
+	t.Parallel()
 	client := newSendOutcomeClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -166,6 +166,7 @@ func failInTransit(*http.Request) (*http.Response, error) {
 }
 
 func TestSendBatchChecks_CountsByTheLastAttempt(t *testing.T) {
+	t.Parallel()
 	const answer = `{"result":{"ok-1":{"allowed":true},"ok-2":{"allowed":false}}}`
 	const internalError = `{"code":"internal_error","message":"internal error"}`
 
@@ -226,6 +227,7 @@ func TestSendBatchChecks_CountsByTheLastAttempt(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			transport := &scriptedTransport{attempts: tc.attempts(cancel)}
