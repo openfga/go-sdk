@@ -175,7 +175,8 @@ func (client *OpenFgaClient) readModelAliases(ctx _context.Context, key modelCac
 		// BatchCheck would fail the same way with the option off, without retrying the request.
 		return nil, failedCall{err: err}
 	case isFgaApiError(executorResponse, err, []int{_nethttp.StatusUnauthorized, _nethttp.StatusForbidden}, nil):
-		// Matched on the response's status, which is there even if its body couldn't be read.
+		// Matched on the response's status, even if its body couldn't be read. With Debug on, such
+		// a body loses the status, so the read falls back like a network error.
 		return nil, noAccess{err: err, status: executorResponse.StatusCode}
 	case isFgaApiError(executorResponse, err, nil,
 		[]string{string(fgaSdk.NOTFOUNDERRORCODE_STORE_ID_NOT_FOUND), string(fgaSdk.ERRORCODE_AUTHORIZATION_MODEL_NOT_FOUND)}):

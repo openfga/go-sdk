@@ -164,7 +164,7 @@ type BatchCheckOptions struct {
 	// once, then compares and sends that copy. So MarshalJSON and MarshalText methods run
 	// once, as with the option off, and numbers are sent as they were first encoded. A
 	// context that can't be encoded fails the call before anything is sent, with the
-	// json.Marshal error.
+	// encoding error.
 	//
 	// It needs an authorization model ID, in these options or on the client, and merges only
 	// with read access to that model. The client keeps up to 32 models it has read, dropping
@@ -184,8 +184,10 @@ type BatchCheckOptions struct {
 	// reason is logged with the log package. The model read isn't retried. Calls with the same
 	// Authorization header then send unmerged without reading the model: for 5 minutes after a
 	// 401 or 403, else for the response's Retry-After, up to 60 seconds, or for 1 second
-	// without one. If the call's context ends before the model is read, the call returns the
-	// context's error and sends nothing.
+	// without one. That's keyed only by the Authorization header, so a 401 from credentials
+	// in another header also makes calls with the same Authorization header send unmerged.
+	// If the call's context ends before the model is read, the call returns the context's
+	// error and sends nothing.
 	MergeEquivalentChecks *bool `json:"merge_equivalent_checks,omitempty"`
 }
 
