@@ -17,6 +17,9 @@ Demonstrates how to use the low-level `APIExecutor` to call all major OpenFGA en
 StreamedListObjects, DeleteStore) using `Execute`, `ExecuteWithDecode`, and `ExecuteStreaming`.
 This is useful for custom or unsupported endpoints where you need full control over the request and response.
 
+**[Error Handling Example](error_handling/write_test.go):**
+Shows how to inspect errors from a tuple write. Run `go test -v ./example/error_handling` from the repository root. The example uses a local test HTTP server.
+
 ### Running the Examples
 
 Prerequisites:
