@@ -17,6 +17,7 @@ import (
 	"github.com/jarcoal/httpmock"
 	"github.com/openfga/go-sdk/credentials"
 	"github.com/openfga/go-sdk/internal/constants"
+	"github.com/openfga/go-sdk/internal/tokenfailure"
 	"github.com/openfga/go-sdk/oauth2"
 	"github.com/openfga/go-sdk/telemetry"
 )
@@ -91,6 +92,201 @@ func TestClientCredentialsEndToEndWithCustomClient(t *testing.T) {
 	// token fetch, since baseClient is injected via oauth2.HTTPClient.
 	if atomic.LoadInt32(&transportHits) == 0 {
 		t.Error("Custom transport was not used for the API request")
+	}
+}
+
+// Not parallel, for the same reason as TestClientCredentialsEndToEndWithCustomClient.
+func TestAPIExecutorTokenErrors(t *testing.T) {
+	issuerDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	issuerDownURL := issuerDown.URL
+	issuerDown.Close()
+
+	tests := []struct {
+		name       string
+		issuerURL  func(t *testing.T) string
+		wantStatus int
+	}{
+		{name: "issuer returns 429", issuerURL: issuerWithStatus(http.StatusTooManyRequests), wantStatus: http.StatusTooManyRequests},
+		{name: "issuer returns 500", issuerURL: issuerWithStatus(http.StatusInternalServerError), wantStatus: http.StatusInternalServerError},
+		{name: "issuer returns 401", issuerURL: issuerWithStatus(http.StatusUnauthorized), wantStatus: http.StatusUnauthorized},
+		{name: "issuer unreachable", issuerURL: func(t *testing.T) string { return issuerDownURL }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var apiCalls atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				apiCalls.Add(1)
+			}))
+			defer api.Close()
+
+			configuration, err := NewConfiguration(Configuration{
+				ApiUrl: api.URL,
+				Credentials: &credentials.Credentials{
+					Method: credentials.CredentialsMethodClientCredentials,
+					Config: &credentials.Config{
+						ClientCredentialsClientId:       "client-id",
+						ClientCredentialsClientSecret:   "client-secret",
+						ClientCredentialsApiTokenIssuer: tc.issuerURL(t),
+					},
+				},
+				HTTPClient:  &http.Client{Transport: &http.Transport{}},
+				RetryParams: &RetryParams{MaxRetry: 0, MinWaitInMs: 1},
+			})
+			if err != nil {
+				t.Fatalf("Failed to create configuration: %v", err)
+			}
+
+			request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+				WithPathParameter("store_id", "01GXSB9YR785C4FYS3C0RTG7B2").
+				WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+				Build()
+			_, err = NewAPIClient(configuration).GetAPIExecutor().Execute(context.Background(), request)
+
+			if apiCalls.Load() != 0 {
+				t.Errorf("API was called %d times without a token; want 0", apiCalls.Load())
+			}
+			var tokenErr *oauth2.TokenError
+			if !errors.As(err, &tokenErr) {
+				t.Fatalf("errors.As(%v, *oauth2.TokenError) = false; want true", err)
+			}
+			if errors.As(err, &FgaApiRateLimitExceededError{}) || errors.As(err, &FgaApiInternalError{}) || errors.As(err, &FgaApiAuthenticationError{}) {
+				t.Errorf("a token failure looks like an API error: %v", err)
+			}
+			var retrieveErr *oauth2.RetrieveError
+			if tc.wantStatus == 0 {
+				if errors.As(err, &retrieveErr) {
+					t.Errorf("errors.As(err, *oauth2.RetrieveError) = true for a network error; want false")
+				}
+				return
+			}
+			if !errors.As(err, &retrieveErr) {
+				t.Fatalf("errors.As(%v, *oauth2.RetrieveError) = false; want true", err)
+			}
+			if retrieveErr.Response.StatusCode != tc.wantStatus {
+				t.Errorf("StatusCode = %d; want %d", retrieveErr.Response.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+// Not parallel, for the same reason as TestClientCredentialsEndToEndWithCustomClient.
+func TestAPIExecutorTokenFailureMarkerKeepsOnlyTheLastAttempt(t *testing.T) {
+	// The first token fetch fails: it tries two auth styles, and both get a 400, which isn't
+	// retried. The executor's retry then gets a token.
+	var tokenRequests atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tokenRequests.Add(1) <= 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer issuer.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal error"}`))
+	}))
+	defer api.Close()
+
+	configuration, err := NewConfiguration(Configuration{
+		ApiUrl: api.URL,
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "client-id",
+				ClientCredentialsClientSecret:   "client-secret",
+				ClientCredentialsApiTokenIssuer: issuer.URL,
+			},
+		},
+		HTTPClient:  &http.Client{Transport: &http.Transport{}},
+		RetryParams: &RetryParams{MaxRetry: 2, MinWaitInMs: 1},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create configuration: %v", err)
+	}
+
+	request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+		WithPathParameter("store_id", "01GXSB9YR785C4FYS3C0RTG7B2").
+		WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+		Build()
+	ctx, marker := tokenfailure.WithMarker(context.Background())
+	_, err = NewAPIClient(configuration).GetAPIExecutor().Execute(ctx, request)
+
+	var internalErr FgaApiInternalError
+	if !errors.As(err, &internalErr) {
+		t.Fatalf("errors.As(%v, FgaApiInternalError) = false; want true", err)
+	}
+	if tokenRequests.Load() != 3 {
+		t.Errorf("token requests = %d; want 3", tokenRequests.Load())
+	}
+	if marker.Marked() {
+		t.Errorf("Marked() = true after a retry got a token; want false")
+	}
+}
+
+// Not parallel, for the same reason as TestClientCredentialsEndToEndWithCustomClient.
+func TestAPIExecutorRequestRetryParamsKeepTheTokenRequestsRetries(t *testing.T) {
+	// The token request's first attempt gets a 500, which the token request retries.
+	var tokenRequests atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tokenRequests.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer issuer.Close()
+	var apiCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer api.Close()
+
+	configuration, err := NewConfiguration(Configuration{
+		ApiUrl: api.URL,
+		Credentials: &credentials.Credentials{
+			Method: credentials.CredentialsMethodClientCredentials,
+			Config: &credentials.Config{
+				ClientCredentialsClientId:       "client-id",
+				ClientCredentialsClientSecret:   "client-secret",
+				ClientCredentialsApiTokenIssuer: issuer.URL,
+			},
+		},
+		HTTPClient:  &http.Client{Transport: &http.Transport{}},
+		RetryParams: &RetryParams{MaxRetry: 1, MinWaitInMs: 1},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create configuration: %v", err)
+	}
+
+	request := NewAPIExecutorRequestBuilder("ReadAuthorizationModel", http.MethodGet, "/stores/{store_id}/authorization-models/{id}").
+		WithPathParameter("store_id", "01GXSB9YR785C4FYS3C0RTG7B2").
+		WithPathParameter("id", "01GXSA8YR785C4FYS3C0RTG7B1").
+		WithRetryParams(&RetryParams{MaxRetry: 0}).
+		Build()
+	_, err = NewAPIClient(configuration).GetAPIExecutor().Execute(context.Background(), request)
+
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if tokenRequests.Load() != 2 || apiCalls.Load() != 1 {
+		t.Errorf("token requests = %d, API calls = %d; want 2 and 1", tokenRequests.Load(), apiCalls.Load())
+	}
+}
+
+func issuerWithStatus(status int) func(t *testing.T) string {
+	return func(t *testing.T) string {
+		issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(issuer.Close)
+		return issuer.URL
 	}
 }
 
