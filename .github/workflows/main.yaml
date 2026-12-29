@@ -33,6 +33,9 @@ jobs:
       - name: Test
         run: go test -race -coverprofile=coverage.txt -covermode=atomic -v ./...
 
+      - name: Check the equivalent-checks cases
+        run: make check-equivalent-checks-cases
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         continue-on-error: true

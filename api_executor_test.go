@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/openfga/go-sdk/internal/constants"
+	"github.com/openfga/go-sdk/oauth2"
 )
 
 // Test helpers
@@ -1045,6 +1046,16 @@ func TestAPIExecutor_DetermineRetry(t *testing.T) {
 			name:               "not_found_error_no_retry",
 			err:                FgaApiNotFoundError{error: "not found", responseStatusCode: 404},
 			response:           &APIExecutorResponse{StatusCode: 404, Headers: http.Header{}},
+			attemptNum:         0,
+			retryParams:        RetryParams{MaxRetry: 3, MinWaitInMs: 50},
+			operationName:      "Test",
+			expectShouldRetry:  false,
+			expectWaitDuration: false,
+		},
+		{
+			name:               "token_error_no_retry",
+			err:                &url.Error{Op: "Get", URL: constants.TestApiUrl, Err: &oauth2.TokenError{Err: errors.New("network error")}},
+			response:           nil,
 			attemptNum:         0,
 			retryParams:        RetryParams{MaxRetry: 3, MinWaitInMs: 50},
 			operationName:      "Test",

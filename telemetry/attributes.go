@@ -10,6 +10,7 @@ import (
 )
 
 const (
+	ATTR_FGA_CLIENT_MODEL_CACHE_RESULT       = "fga-client.model_cache.result"
 	ATTR_FGA_CLIENT_REQUEST_CLIENT_ID        = "fga-client.request.client_id"
 	ATTR_FGA_CLIENT_REQUEST_METHOD           = "fga-client.request.method"
 	ATTR_FGA_CLIENT_REQUEST_MODEL_ID         = "fga-client.request.model_id"
@@ -29,6 +30,7 @@ const (
 )
 
 var (
+	FGAClientModelCacheResult      = &Attribute{Name: ATTR_FGA_CLIENT_MODEL_CACHE_RESULT}
 	FGAClientRequestClientID       = &Attribute{Name: ATTR_FGA_CLIENT_REQUEST_CLIENT_ID}
 	FGAClientRequestMethod         = &Attribute{Name: ATTR_FGA_CLIENT_REQUEST_METHOD}
 	FGAClientRequestModelID        = &Attribute{Name: ATTR_FGA_CLIENT_REQUEST_MODEL_ID}
@@ -86,6 +88,14 @@ func (m *Metrics) PrepareAttributes(metric MetricInterface, attrs map[*Attribute
 		}
 
 		allowed = config.METRIC_HISTOGRAM_HTTP_REQUEST_DURATION
+	case METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED:
+		allowed = config.METRIC_COUNTER_BATCH_CHECK_CHECKS_REQUESTED
+	case METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT:
+		allowed = config.METRIC_COUNTER_BATCH_CHECK_CHECKS_SENT
+	case METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK:
+		allowed = config.METRIC_COUNTER_BATCH_CHECK_MERGE_FALLBACK
+	case METRIC_COUNTER_MODEL_CACHE_LOOKUP:
+		allowed = config.METRIC_COUNTER_MODEL_CACHE_LOOKUP
 	}
 
 	if allowed == nil {
@@ -98,6 +108,10 @@ func (m *Metrics) PrepareAttributes(metric MetricInterface, attrs map[*Attribute
 		}
 
 		switch attr {
+		case FGAClientModelCacheResult:
+			if allowed.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT == nil || !allowed.ATTR_FGA_CLIENT_MODEL_CACHE_RESULT.Enabled {
+				continue
+			}
 		case FGAClientRequestClientID:
 			if allowed.ATTR_FGA_CLIENT_REQUEST_CLIENT_ID == nil || !allowed.ATTR_FGA_CLIENT_REQUEST_CLIENT_ID.Enabled {
 				continue

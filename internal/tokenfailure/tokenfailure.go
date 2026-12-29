@@ -31,8 +31,8 @@ func Mark(ctx context.Context) {
 	}
 }
 
-// Clear records that a request made with ctx got a token, so a retry that gets one clears
-// an earlier failure. It does nothing if ctx has no Marker.
+// Clear records that a request made with ctx got a token, so the marker reflects the last
+// attempt. It does nothing if ctx has no Marker.
 func Clear(ctx context.Context) {
 	if marker, ok := ctx.Value(markerKey{}).(*Marker); ok {
 		marker.failed.Store(false)
